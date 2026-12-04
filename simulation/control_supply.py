@@ -3,8 +3,7 @@
 
 """Validate the published Linux simulation Control receipt."""
 
-from hashlib import sha256
-from pathlib import PurePosixPath
+from hashlib import file_digest, sha256
 import re
 
 from build.locked_json import json_object
@@ -14,8 +13,11 @@ CONTROL_REPOSITORY = "mimicverse/onboard-robot-control"
 CONTROL_EXECUTABLE = "onboard-simulation-control"
 CONTROL_TARGET = "x86_64-unknown-linux-gnu"
 REQUIREMENTS = "simulation/mujoco/requirements-linux-x86_64-cp312.txt"
-RUNTIME_FILES = {REQUIREMENTS, "simulation/mujoco/plant.py", "simulation/mujoco/world.py",
-                 "simulation/mujoco/gimbal.py", "simulation/mujoco/scene_assets.py"}
+PYTHON_DIRECTORY = "python"
+PYTHON_MAGIC = "cb0d0d0a"
+BYTECODE_HEADER = bytes.fromhex(PYTHON_MAGIC) + b"\x01\x00\x00\x00"
+RUNTIME_FILES = {REQUIREMENTS, "simulation/mujoco/plant.pyc", "simulation/mujoco/world.pyc",
+                 "simulation/mujoco/gimbal.pyc", "simulation/mujoco/scene_assets.pyc"}
 
 
 def hex_digest(value, size):
@@ -26,8 +28,9 @@ def read_control_build(data, selected):
     if sha256(data).hexdigest() != selected.get("source_build_record_sha256"):
         raise ValueError("Simulation Control build record SHA-256 differs")
     build = json_object(data)
-    if (selected.get("repository") != CONTROL_REPOSITORY
-            or build.get("repository") != CONTROL_REPOSITORY
+    repository = selected.get("repository")
+    if (repository != CONTROL_REPOSITORY
+            or build.get("repository") != repository
             or build.get("role") != CONTROL_EXECUTABLE or build.get("target") != CONTROL_TARGET
             or not isinstance(build.get("version"), str) or not build["version"].strip()
             or build.get("artifact_sha256") != selected.get("sha256")
@@ -42,14 +45,42 @@ def read_control_build(data, selected):
         raise ValueError("Invalid simulation Control SDK archive inventory")
     python = build.get("python")
     if (not isinstance(python, dict) or "base_prefix" in python
+            or python.get("bytecode_magic") != PYTHON_MAGIC
             or not isinstance(python.get("version"), str) or not python["version"].startswith("3.12.")):
-        raise ValueError("Simulation Control requires a relocatable CPython 3.12 build record")
+        raise ValueError("Simulation Control requires a sourceless CPython 3.12 build record")
     files = build.get("runtime_files")
-    if not isinstance(files, dict) or not RUNTIME_FILES <= files.keys():
-        raise ValueError("Simulation Control build record lacks required runtime files")
-    for name, pin in files.items():
-        path = PurePosixPath(name)
-        if (path.is_absolute() or path.parts[:2] != ("simulation", "mujoco") or len(path.parts) < 3
-                or ".." in path.parts or "\\" in name or path.as_posix() != name or not hex_digest(pin, 64)):
-            raise ValueError(f"Invalid simulation Control runtime file: {name}")
+    if not isinstance(files, dict) or files.keys() != RUNTIME_FILES or any(
+        not hex_digest(pin, 64) for pin in files.values()
+    ):
+        raise ValueError("Invalid simulation Control runtime file inventory")
     return build
+
+
+def stage_control_runtime(source, target, build):
+    for name, pin in build["runtime_files"].items():
+        path = (source / name).resolve(strict=True)
+        if not path.is_relative_to(source) or not path.is_file():
+            raise ValueError(f"Simulation Control runtime file escapes its supplier package: {name}")
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != pin:
+            raise ValueError(f"Simulation release digest differs: {path}")
+        if path.suffix == ".pyc" and not data.startswith(BYTECODE_HEADER):
+            raise ValueError(f"Invalid simulation bytecode header: {name}")
+        member = target / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        with member.open("xb") as file:
+            file.write(data)
+
+
+def stage_installed_control_runtime(executable, target):
+    source = executable.parent.parent
+    material = source / "control-material.json"
+    if material.is_file():
+        selected = json_object(material.read_bytes())
+    else:
+        selected = json_object((source / "release.json").read_bytes())["executables"]["control"]
+    build = read_control_build(executable.with_name("build.json").read_bytes(), selected)
+    with executable.open("rb") as binary:
+        if file_digest(binary, "sha256").hexdigest() != build["artifact_sha256"]:
+            raise ValueError("Installed Simulation Control executable differs from the selected supplier")
+    stage_control_runtime(source, target, build)

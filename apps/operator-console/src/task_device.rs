@@ -224,8 +224,12 @@ fn project_cancel_reply(action: &DeviceAction, execution_id: u64) -> Result<Valu
     );
     let acquisition = outcome(action.acquisition.as_ref())?;
     if let Some(receipt) = action.cancel_release.as_ref() {
-        return project_cancel_receipt(receipt, cancel_grant(acquisition.as_ref()))
-            .map(|(value, _)| value);
+        return project_cancel_receipt(
+            receipt,
+            cancel_grant(acquisition.as_ref()),
+            action.cancel_dispatched_by_owner,
+        )
+        .map(|(value, _)| value);
     }
     let never_acquired = match (action.operation, acquisition.as_ref()) {
         (0, None) => action.acquisition.is_none(),
@@ -259,6 +263,7 @@ fn cancel_grant(acquisition: Option<&Outcome>) -> Option<(u64, u64)> {
 fn project_cancel_receipt(
     receipt: &DeviceSubmission,
     original: Option<(u64, u64)>,
+    dispatched_by_owner: bool,
 ) -> Result<(Value, Option<u64>)> {
     let reply = outcome(receipt.receipt.as_ref())?;
     let (state, evidence, failed) = match reply.as_ref() {
@@ -279,12 +284,16 @@ fn project_cancel_receipt(
         Some(Outcome::Denied(reason)) => ("unconfirmed", Some(reason.as_str()), None),
         _ => ("pending", None, None),
     };
-    Ok((
-        json!({
-            "number": receipt.operation.to_string(), "state": state, "evidence": evidence,
-        }),
-        failed,
-    ))
+    let mut value = json!({
+        "number": receipt.operation.to_string(), "state": state, "evidence": evidence,
+    });
+    if receipt.operation != 0
+        && original.is_some()
+        && (matches!(reply, Some(Outcome::Pending)) || (dispatched_by_owner && reply.is_none()))
+    {
+        value["accepted"] = json!(true);
+    }
+    Ok((value, failed))
 }
 
 pub(super) fn cancel_receipt(
@@ -322,8 +331,14 @@ pub(super) fn cancel_receipt(
         ));
     };
     project_response(
-        query_cancel_release(client, execution_id, release_number)
-            .map(|receipt| project_cancel_receipt(&receipt, Some(target)).map(|(value, _)| value)),
+        query_cancel_release(client, execution_id, release_number).map(|receipt| {
+            let dispatched = action.cancel_dispatched_by_owner
+                && action
+                    .cancel_release
+                    .as_ref()
+                    .is_some_and(|first| first.operation == release_number);
+            project_cancel_receipt(&receipt, Some(target), dispatched).map(|(value, _)| value)
+        }),
     )
 }
 
@@ -372,7 +387,7 @@ fn pending_retry_predecessor(
     let Some(receipt) = lookup(previous).filter(|receipt| receipt.operation == previous) else {
         return Ok(None);
     };
-    project_cancel_receipt(&receipt, Some(original)).map(|(_, failed)| failed)
+    project_cancel_receipt(&receipt, Some(original), false).map(|(_, failed)| failed)
 }
 
 fn project_current(client: &Client, action: DeviceAction) -> Result<(Value, bool)> {
@@ -401,7 +416,8 @@ fn project(
         .flatten();
     let (cancel, failed) = match action.cancel_release.as_ref() {
         Some(receipt) => {
-            let (value, failed) = project_cancel_receipt(receipt, original)?;
+            let (value, failed) =
+                project_cancel_receipt(receipt, original, action.cancel_dispatched_by_owner)?;
             (Some(value), failed)
         }
         None => (None, None),
@@ -411,7 +427,7 @@ fn project(
         Some(receipt) => {
             let expected =
                 original.filter(|_| failed.is_some_and(|first| receipt.operation > first));
-            let (value, retry_failed) = project_cancel_receipt(receipt, expected)?;
+            let (value, retry_failed) = project_cancel_receipt(receipt, expected, false)?;
             let predecessor =
                 if let (None, Some(target), Some(first), HandbackRecoveryStatus::Ready) =
                     (retry_failed, expected, failed, readiness)
@@ -880,6 +896,53 @@ mod tests {
         })
         .unwrap();
         assert!(waiting["after_cancel_release"].is_null());
+    }
+
+    #[test]
+    fn pending_cancellation_requires_a_bound_live_dispatch_or_control_receipt() {
+        let mut submission = DeviceSubmission {
+            operation: 4,
+            receipt: None,
+        };
+        let project = |submission: &DeviceSubmission, grant, dispatched| {
+            project_cancel_receipt(submission, grant, dispatched)
+                .unwrap()
+                .0
+        };
+        assert!(
+            project(&submission, Some((1, 17)), false)
+                .get("accepted")
+                .is_none()
+        );
+        submission.receipt = Some(DeviceReceipt {
+            outcome: vec![],
+            reason: "Unconfirmed".into(),
+        });
+        assert!(
+            project(&submission, Some((1, 17)), false)
+                .get("accepted")
+                .is_none()
+        );
+        assert!(project(&submission, None, true).get("accepted").is_none());
+        assert_eq!(project(&submission, Some((1, 17)), true)["accepted"], true);
+        submission.receipt.as_mut().unwrap().outcome =
+            serde_json::to_vec(&Outcome::Pending).unwrap();
+        assert!(project(&submission, None, false).get("accepted").is_none());
+        assert_eq!(project(&submission, Some((1, 17)), false)["accepted"], true);
+        assert_eq!(
+            project(&submission, Some((1, 17)), false)["state"],
+            "pending"
+        );
+        submission.receipt = Some(closure(18, true, "Another generation"));
+        assert!(
+            project(&submission, Some((1, 17)), true)
+                .get("accepted")
+                .is_none()
+        );
+        assert_eq!(
+            project(&submission, Some((1, 17)), true)["state"],
+            "pending"
+        );
     }
 
     #[test]

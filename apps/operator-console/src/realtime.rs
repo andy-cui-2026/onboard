@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use onboard_operator_client::unix_socket;
 use onboard_realtime_wire::{
-    Command, FRAME_LIMIT, IMAGE_LIMIT, Image, Resolution, Resolve, Ticket, VERSION,
+    Command, FRAME_LIMIT, IMAGE_LIMIT, Image, Motion, Resolution, Resolve, Ticket, VERSION,
 };
 use onboard_task_query::ORIGINAL_ID_LIMIT;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -203,7 +203,12 @@ impl Turns {
             response.turn.as_str() == turn.turn.as_str(),
             "Realtime relay returned another browser turn"
         );
-        Ok(response.selection.map(|selection| selection.skill_id))
+        Ok(response
+            .selection
+            .and_then(|selection| match selection.motion {
+                Motion::Start { skill_id } => Some(skill_id),
+                _ => None,
+            }))
     }
 
     pub(super) fn image(

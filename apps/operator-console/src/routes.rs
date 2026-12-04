@@ -111,7 +111,7 @@ pub(super) fn handle(
             return problem(404, "Realtime voice is unavailable in this console.");
         };
         return match task.realtime.try_lock() {
-            Ok(_slot) => motion.voice(turns, request, deadline),
+            Ok(_slot) => motion.voice(turns, request, deadline, task.owner.as_ref()),
             Err(TryLockError::WouldBlock) => problem(429, "Another voice request is in progress."),
             Err(TryLockError::Poisoned(_)) => problem(503, "Realtime voice is unavailable."),
         };

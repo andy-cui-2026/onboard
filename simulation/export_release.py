@@ -4,13 +4,13 @@
 """Export the Linux simulation release from an approved Profile and build inputs."""
 
 import argparse
+from functools import partial
 from gzip import GzipFile
 from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
-from runpy import run_path
 import subprocess
 import sys
 import tarfile
@@ -22,21 +22,32 @@ if not __package__:
 from build.cargo_manifest import checkout_identity
 from build.locked_json import json_object
 from build.motion_profile import direct_motion_actions
-from simulation.control_supply import CONTROL_EXECUTABLE, REQUIREMENTS, hex_digest, read_control_build
-from simulation.launch import (
-    CHECKOUT, desktop_browser, is_linux_x86_64_elf, realtime_settings, resolve_profile_paths,
-    simulation_identities, stage_payload,
+from build.release_assets import confined_file, read_description_projection
+from simulation.camera_supply import CAMERA_BUILD_RECORD, CAMERA_EXECUTABLE, read_camera_build
+from simulation.control_supply import (
+    CONTROL_EXECUTABLE, PYTHON_DIRECTORY, REQUIREMENTS, hex_digest, read_control_build, stage_control_runtime,
 )
+from simulation.launch import (
+    CHECKOUT, camera_provider_settings, console_media_arguments, desktop_browser, is_linux_x86_64_elf,
+    realtime_settings, resolve_profile_paths, simulation_identities, stage_payload,
+)
+from simulation.python_runtime import compile_modules, stage_python_dependencies, verify_sourceless_tree
 
 
 ARCHIVE_ROOT = "onboard-simulation"
+SCENE_FILES = {"urdf": "urdf/robot.urdf", "mjcf": "mjcf/robot.xml",
+               "actuator_parameters": "actuator/parameters.json"}
+SCENE_MESHES = {"visual_meshes": ("meshes/visual", ".stl"),
+                "collision_meshes": ("mjcf/collision", ".obj")}
 RUNTIME_ASSETS = ("LICENSE", "apps/docs/realtime-voice.md", "docs/simulation.md",
+                  "build/locked_json.py", "simulation/camera_identity.py", "simulation/control_supply.py",
                   "simulation/launch.py")
 BINARIES = {
     "control": CONTROL_EXECUTABLE,
     "console": "onboard-console",
     "skill": "onboard-skill-execution-runtime",
     "realtime_relay": "onboard-realtime-relay",
+    "camera_provider": CAMERA_EXECUTABLE,
 }
 
 
@@ -57,8 +68,12 @@ def stage_file(root, member, content):
 
 def stage_code(root):
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *RUNTIME_ASSETS], cwd=CHECKOUT)
+    modules = []
     for member in tracked.decode().split("\0")[:-1]:
         stage_file(root, member, (CHECKOUT / member).read_bytes())
+        if member.endswith(".py"):
+            modules.append(root / member)
+    compile_modules(root, modules)
 
 
 def validate_desktop_browser(profile):
@@ -81,22 +96,21 @@ def validate_desktop_browser(profile):
         raise ValueError("Simulation release browser must use the private launcher profile")
 
 
-def stage_wheels(root, wheelhouse):
-    if (sys.platform != "linux" or os.uname().machine != "x86_64"
-            or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
-        raise ValueError("Simulation release export requires Linux x86-64 CPython 3.12")
+def download_wheels(root, wheelhouse, destination):
     subprocess.run([
         sys.executable, "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
         "--no-index", "--no-cache-dir", "--find-links", wheelhouse.resolve(strict=True),
         "--only-binary=:all:", "--require-hashes", "-r", root / REQUIREMENTS,
-        "--dest", root / "wheelhouse",
+        "--dest", destination,
     ], check=True, stdout=sys.stderr, env=os.environ | {"PIP_CONFIG_FILE": os.devnull})
 
 
-def stage_binaries(root, profile, expected):
+def stage_binaries(root, profile, expected, *, identity=None):
     active = BINARIES.copy()
     if profile.get("realtime") is None:
         del active["realtime_relay"]
+    if camera_provider_settings(profile) is None:
+        del active["camera_provider"]
     if not isinstance(expected, dict) or expected.keys() != active.keys():
         raise ValueError("Simulation materials must identify exactly the configured Linux executables")
     executables = profile["executables"]
@@ -104,7 +118,7 @@ def stage_binaries(root, profile, expected):
     for key, name in active.items():
         record = expected[key]
         fields = {"repository", "source_commit", "source_tree", "sha256"}
-        if key == "control":
+        if key in ("control", "camera_provider"):
             fields.add("source_build_record_sha256")
         if (not isinstance(record, dict) or record.keys() != fields
                 or not isinstance(record["repository"], str) or not record["repository"].strip()
@@ -124,16 +138,92 @@ def stage_binaries(root, profile, expected):
             build = read_control_build(build_bytes, record)
             supplier = build_path.parent.parent.resolve(strict=True)
             stage_file(root, "bin/build.json", build_bytes)
-            for path, pin in build["runtime_files"].items():
-                file = (supplier / path).resolve(strict=True)
-                if not file.is_relative_to(supplier) or not file.is_file():
-                    raise ValueError(f"Simulation Control runtime file escapes its supplier package: {path}")
-                stage_file(root, path, read_locked(file, pin))
+            stage_control_runtime(supplier, root, build)
+        elif key == "camera_provider":
+            build_path = Path(executables[key]).with_name(CAMERA_BUILD_RECORD)
+            build_bytes = build_path.read_bytes()
+            read_camera_build(build_bytes, record, identity or checkout_identity())
+            stage_file(root, f"bin/{CAMERA_BUILD_RECORD}", build_bytes)
         executables[key] = member
         artifacts[key] = record | {"path": member}
     for key in BINARIES.keys() - active.keys():
         executables.pop(key, None)
     return artifacts
+
+
+def stage_scene_files(source, expected, target, *, projection=None):
+    """Copy the approved scene inventory without loading its runtime."""
+    manifest = read_locked(source, expected)
+    scene = json_object(manifest)
+    assets = scene["assets"]
+    required = SCENE_FILES.keys() | {"visual_meshes"}
+    allowed = SCENE_FILES.keys() | SCENE_MESHES.keys()
+    if (type(scene["schema_version"]) is not int or scene["schema_version"] != 1
+            or not isinstance(assets, dict) or not required <= assets.keys() <= allowed):
+        raise ValueError("Invalid simulation scene asset inventory")
+
+    def asset(entry):
+        if (not isinstance(entry, dict) or entry.keys() != {"path", "sha256"}
+                or not isinstance(entry["path"], str) or not hex_digest(entry["sha256"], 64)):
+            raise ValueError("Simulation scene assets require a path and SHA-256")
+        return entry["path"], entry["sha256"]
+
+    files = {}
+    for key, canonical in SCENE_FILES.items():
+        name, pin = asset(assets[key])
+        if name != canonical:
+            raise ValueError(f"Simulation scene asset must use the canonical path: {canonical}")
+        files[name] = pin
+    mesh_names = set()
+    for key, (directory, suffix) in SCENE_MESHES.items():
+        entries = assets.get(key, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Invalid simulation scene mesh inventory: {key}")
+        for entry in entries:
+            name, pin = asset(entry)
+            member = Path(name)
+            if (member.parent != Path(directory) or member.suffix != suffix or member.as_posix() != name
+                    or "\\" in name or member.name in mesh_names):
+                raise ValueError(f"Invalid or duplicate simulation scene mesh: {name}")
+            mesh_names.add(member.name)
+            files[name] = pin
+
+    source_root = source.parent
+    entries = list(source_root.rglob("*"))
+    present = {item.relative_to(source_root).as_posix() for item in entries if item.is_file()}
+    inventory = set(files) | {source.name}
+    geometry = {}
+    projection_root = source_root
+    if projection is not None:
+        projection_root, projection_bytes, geometry = projection
+        description = scene["source"]["description"]
+        projected_source = json_object(projection_bytes)["source"]
+        if (description["manifest_sha256"] != sha256(projection_bytes).hexdigest()
+                or any(description[key] != projected_source[key] for key in ("commit", "tree", "repository"))
+                or geometry != {name: pin for name, pin in files.items() if name != SCENE_FILES["actuator_parameters"]}):
+            raise ValueError("Simulation scene differs from the selected Description projection")
+    if (not inventory - geometry.keys() <= present <= inventory
+            or any(item.is_symlink() or not (item.is_file() or item.is_dir()) for item in entries)):
+        raise ValueError("Simulation scene directory differs from its manifest inventory")
+
+    for name, pin in files.items():
+        directory = projection_root if name in geometry else source_root
+        stage_file(target.parent, name, read_locked(confined_file(directory, name), pin))
+    stage_file(target.parent, target.name, manifest)
+
+
+def verify_exported_scene(root, digest):
+    # Import only the selected runtime from the disposable archive tree.
+    command = """
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root), str(root / sys.argv[3])]
+from simulation.mujoco import plant
+from simulation.mujoco.scene_assets import read_scene
+read_scene(root / "payload/scene/scene.json", sys.argv[2])
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", command, root, digest, PYTHON_DIRECTORY], check=True)
 
 
 def validate_onnx_runtime_payload(root, profile):
@@ -198,25 +288,43 @@ def export(args):
     direct_motion_actions(profile)
     validate_desktop_browser(profile)
     simulation_identities(profile, realtime_settings(profile), launch_browser="browser" in profile)
+    if camera_provider_settings(profile) is not None:
+        media = profile["console"].get("media", [])
+        console_media_arguments(media)
+        if any(group[0] == "--camera-preview" for group in media):
+            raise ValueError("The simulation camera and an external camera cannot both supply the main image")
     host_paths = (value for name, value in profile["executables"].items() if name not in BINARIES)
     if any(not Path(path).is_absolute() for path in host_paths):
         raise ValueError("Simulation release host executable paths must be absolute")
     working_paths = {field: profile[field] for field in ("runtime_directory", "state_directory")}
     resolve_profile_paths(profile, profile_path.parent)
     profile.update(working_paths)
+    if (args.description is None) != (args.description_sha256 is None):
+        raise ValueError("Supply the Description projection directory and manifest SHA-256 together")
+    projection = None
+    if args.description is not None:
+        if profile["payload"]["sha256"].get("description/manifest.json") != args.description_sha256:
+            raise ValueError("The Simulation Profile must lock the selected Description projection manifest")
+        projection = (args.description, *read_description_projection(args.description, args.description_sha256))
     if args.output.exists():
         raise ValueError("Simulation release output must not already exist")
+    if (sys.platform != "linux" or os.uname().machine != "x86_64"
+            or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
+        raise ValueError("Simulation release export requires Linux x86-64 CPython 3.12")
     with TemporaryDirectory(prefix="onboard-simulation-export-", dir=args.output.parent) as temporary:
         root = Path(temporary) / ARCHIVE_ROOT
         root.mkdir()
         stage_code(root)
-        artifacts = stage_binaries(root, profile, materials["executables"])
-        stage_wheels(root, args.wheelhouse)
+        artifacts = stage_binaries(root, profile, materials["executables"], identity=(commit, tree))
+        wheels = root.parent / "wheels"
+        download_wheels(root, args.wheelhouse, wheels)
         build = json_object((root / "bin/build.json").read_bytes())
-        if tree_inventory(root / "wheelhouse") != build["wheel_sha256"]:
+        if tree_inventory(wheels) != build["wheel_sha256"]:
             raise ValueError("Simulation release wheels differ from the Control supplier")
-        scene = run_path(str(root / "simulation/mujoco/scene_assets.py"))
-        stage_payload(profile, root, stage_scene=scene["stage_scene"])
+        stage_python_dependencies(root, wheels)
+        stage_payload(profile, root, stage_scene=partial(stage_scene_files, projection=projection),
+                      description_manifest=projection[1] if projection is not None else None)
+        verify_exported_scene(root, profile["payload"]["sha256"]["scene/scene.json"])
         validate_onnx_runtime_payload(root, profile)
         profile["payload"]["directory"] = "payload"
         stage_library(root, profile["skill"]["library"])
@@ -235,6 +343,7 @@ def export(args):
                               "sha256": profile["skill"]["library"]["sha256"]},
         }
         stage_file(root, "release.json", (json.dumps(release, indent=2, sort_keys=True) + "\n").encode())
+        verify_sourceless_tree(root)
         sums = "".join(f"{digest}  {member}\n" for member, digest in tree_inventory(root).items())
         stage_file(root, "SHA256SUMS", sums.encode())
         if checkout_identity() != (commit, tree):
@@ -252,6 +361,8 @@ if __name__ == "__main__":
     for name in ("profile", "materials", "wheelhouse", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--materials-sha256", required=True)
+    parser.add_argument("--description", type=Path, help="Extracted runtime_geometry projection directory")
+    parser.add_argument("--description-sha256", help="Approved SHA-256 of the Description projection manifest")
     try:
         print(json.dumps(export(parser.parse_args()), indent=2, sort_keys=True))
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:

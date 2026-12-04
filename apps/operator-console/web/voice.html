@@ -11,5 +11,14 @@ SPDX-License-Identifier: GPL-3.0-only
     </dl>
     <p id="voice-status" class="source-detail" role="status" hidden></p>
     <p id="voice-camera-sharing" class="source-detail" role="status" data-image-limit="<!-- image-limit -->" hidden>Camera sharing on</p>
+    <details class="panel-details">
+      <summary>Voice details</summary>
+      <button id="voice-monitor" class="secondary assistant-toggle" type="button" aria-pressed="false">Monitor audio</button>
+      <p id="voice-monitor-status" class="source-detail" role="status" hidden></p>
+      <dl class="source-detail" aria-live="polite">
+        <div hidden><dt>Model action</dt><dd id="voice-action"></dd></div>
+        <div hidden><dt>Execution feedback</dt><dd id="voice-execution"></dd></div>
+      </dl>
+    </details>
   </div>
 </div>

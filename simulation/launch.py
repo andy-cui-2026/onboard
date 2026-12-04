@@ -27,6 +27,14 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(CHECKOUT))
 
+from simulation.camera_identity import CAMERA_EXECUTABLE, stage_camera_executable
+from simulation.control_supply import PYTHON_DIRECTORY, stage_installed_control_runtime
+
+
+PACKAGED = Path(__file__).suffix == ".pyc"
+if PACKAGED:
+    sys.path.insert(0, str(CHECKOUT / PYTHON_DIRECTORY))
+
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
@@ -64,6 +72,27 @@ def resolve_profile_paths(profile, directory):
         for field in ("artifact", "verification"):
             entry[field] = resolve(entry[field])
     return profile
+
+
+def load_profile(path):
+    requested = Path(os.path.abspath(path))
+    expected = None
+    if (PACKAGED and requested.parts[-4:-2] == ("payload", "start-profiles")
+            and requested.name == "profile.json" and requested.parents[3].resolve() == CHECKOUT):
+        # Resolve installation aliases without following links within the profile member.
+        member = Path(*requested.parts[-4:])
+        for line in (CHECKOUT / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest, _, name = line.partition("  ")
+            if name == member.as_posix():
+                expected = digest
+                break
+    resolved = path.resolve(strict=True)
+    if expected is not None and resolved != CHECKOUT / member:
+        raise ValueError("Bundled Simulation Profile cannot use a symbolic link")
+    data = resolved.read_bytes()
+    if expected is not None and expected != sha256(data).hexdigest():
+        raise ValueError("Bundled Simulation Profile SHA-256 differs")
+    return resolve_profile_paths(json.loads(data), CHECKOUT if expected is not None else resolved.parent)
 
 
 def is_linux_x86_64_elf(data):
@@ -339,7 +368,8 @@ def project_operator_joint(settings, control, actions, run, uid):
 
 def simulation_identities(profile, realtime, *, launch_browser):
     settings = profile.get("services")
-    if settings is None and realtime is None and "operator_joint" not in profile:
+    camera = camera_provider_settings(profile)
+    if settings is None and realtime is None and camera is None and "operator_joint" not in profile:
         return {}
     required = {"control_uid", "console_uid", "service_gid"}
     if launch_browser:
@@ -352,6 +382,8 @@ def simulation_identities(profile, realtime, *, launch_browser):
     }
     if realtime is not None:
         uids["relay"] = realtime["relay_uid"]
+    if camera is not None:
+        uids["camera"] = camera["uid"]
     if launch_browser:
         uids["browser"] = settings["browser_uid"]
     group = settings["service_gid"]
@@ -363,6 +395,65 @@ def simulation_identities(profile, realtime, *, launch_browser):
         name: {"user": uid, "group": group, "extra_groups": [], "umask": 0o007}
         for name, uid in uids.items()
     }
+
+
+def camera_provider_settings(profile):
+    settings = profile.get("camera_provider")
+    if (settings is not None) != ("camera_provider" in profile.get("executables", {})):
+        raise ValueError("A simulation camera requires both an executable and a configuration")
+    if settings is None:
+        return None
+    if (not isinstance(settings, dict) or set(settings) != {"config", "uid"}
+            or not isinstance(settings["config"], str)):
+        raise ValueError("Invalid simulation camera provider settings")
+    path = Path(settings["config"])
+    if (path.is_absolute() or ".." in path.parts or not path.is_relative_to("payload")
+            or path.relative_to("payload").as_posix() not in profile["payload"]["sha256"]):
+        raise ValueError("The simulation camera configuration must be a locked payload member")
+    return settings
+
+
+def qualify_camera_provider(profile, control, run, console_origin, console_uid, identity, timeout, env):
+    camera = profile["camera_provider"]
+    supplied = Path(profile["executables"]["camera_provider"]).resolve(strict=True)
+    binary = run / CAMERA_EXECUTABLE
+    stage_camera_executable(supplied, binary)
+    if not is_linux_x86_64_elf(binary.read_bytes()):
+        raise ValueError("The simulation camera provider must be a Linux x86-64 ELF")
+    share(binary, identity["group"], 0o550)
+    directory = run / "camera"
+    service_directory(directory, identity, 0o750)
+    endpoint = directory / "camera.sock"
+    scene = control["hardware"]["scene"]
+    configuration = write_json(run / "camera.json", {
+        "schema_version": 1,
+        "camera_config": str(run / camera["config"]),
+        "scene": {"path": str(run / scene["path"]), "sha256": scene["sha256"]},
+        "gimbal_enabled": "operator_joint" in profile,
+        "world_binding": control["control"]["identity"],
+        "console_origin": console_origin,
+        "console_uid": console_uid,
+        "io_timeout_ms": profile["console"]["io_timeout_ms"],
+        "socket_path": str(endpoint),
+    })
+    share(configuration, identity["group"], 0o440)
+    report = json.loads(check_configuration(
+        [binary, "check-config", "--config", configuration], run, timeout,
+        "Simulation camera configuration", env=env, **identity,
+    ))
+    expected = {"config_sha256", "protocol", "socket_path", "console_uid",
+                "stream", "sensor_entity", "max_frame_bytes"}
+    if (not isinstance(report, dict) or report.keys() != expected
+            or report["protocol"] != "ONBCAM01"
+            or report["config_sha256"] != sha256(configuration.read_bytes()).hexdigest()
+            or report["socket_path"] != str(endpoint) or report["console_uid"] != console_uid
+            or any(not isinstance(report[field], str) or not report[field]
+                   for field in ("stream", "sensor_entity"))
+            or type(report["max_frame_bytes"]) is not int or not 0 < report["max_frame_bytes"] < 2**32):
+        raise ValueError("Simulation camera did not qualify its configured stream")
+    argv = ["--camera-preview", str(endpoint), report["stream"], report["sensor_entity"],
+            str(report["max_frame_bytes"])]
+    return binary, configuration, endpoint, argv
 
 
 def realtime_settings(profile):
@@ -437,14 +528,14 @@ def share(path, group, mode):
     os.chmod(path, mode)
 
 
-def skill_ready(notify, process, uid):
+def service_ready(notify, process, uid, name="Skill Runtime"):
     credentials = struct.Struct("3i")
     message, ancillary, flags, _ = notify.recvmsg(1024, socket.CMSG_SPACE(credentials.size))
     if (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or not message.startswith(b"READY=1")
             or not any(level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
                        and credentials.unpack(data)[:2] == (process.pid, uid)
                        for level, kind, data in ancillary)):
-        raise RuntimeError("Skill Runtime did not authenticate its readiness notification")
+        raise RuntimeError(f"{name} did not authenticate its readiness notification")
 
 
 def project_motion_actions(profile, skill, modes, run_binding):
@@ -613,22 +704,30 @@ def qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
     return control_path, bounded_motion
 
 
-def snapshot_environment(run):
-    if sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix:
-        raise ValueError("Start Onboard with the locked CPython 3.12 environment")
-    site = Path(sys.prefix) / "lib" / "python3.12" / "site-packages"
+def snapshot_environment(run, control_runtime=CHECKOUT):
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        raise ValueError("Start Onboard with CPython 3.12")
+    if PACKAGED:
+        site = CHECKOUT / PYTHON_DIRECTORY
+        if not site.is_dir():
+            raise ValueError("Simulation release lacks its application-private Python dependencies")
+    else:
+        if sys.prefix == sys.base_prefix:
+            raise ValueError("Start the source checkout with its locked virtual environment")
+        site = Path(sys.prefix) / "lib" / "python3.12" / "site-packages"
     return os.environ | {
-        "PYTHONPATH": os.pathsep.join(map(str, (CHECKOUT, site))),
+        "PYTHONPATH": os.pathsep.join(map(str, (control_runtime, site))),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPYCACHEPREFIX": str(run / "python-cache"),
         "PYTHONNOUSERSITE": "1",
+        "PYTHONSAFEPATH": "1",
         "PYTHONHOME": sys.base_prefix,
         "LD_LIBRARY_PATH": str(Path(sys.base_prefix) / "lib"),
         "OPENBLAS_NUM_THREADS": "1",
     }
 
 
-def stage_payload(profile, run, *, stage_scene=None):
+def stage_payload(profile, run, *, stage_scene=None, description_manifest=None):
     if stage_scene is None:
         from simulation.mujoco.scene_assets import stage_scene
 
@@ -650,25 +749,26 @@ def stage_payload(profile, run, *, stage_scene=None):
         path = Path(name)
         if path.is_absolute() or not path.parts or ".." in path.parts:
             raise ValueError(f"Invalid simulation payload member: {name}")
-        installed = source / path
-        try:
-            resolved = installed.resolve(strict=True)
-        except OSError as error:
-            raise ValueError(f"Simulation payload member is unavailable: {name}") from error
-        if not resolved.is_relative_to(source):
-            raise ValueError(f"Simulation payload member resolves outside its source: {name}")
         target = run / "payload" / path
-        if path == scene:
+        if name == "description/manifest.json" and description_manifest is not None:
+            data = description_manifest
+        else:
+            installed = source / path
+            try:
+                resolved = installed.resolve(strict=True)
+            except OSError as error:
+                raise ValueError(f"Simulation payload member is unavailable: {name}") from error
+            if not resolved.is_relative_to(source):
+                raise ValueError(f"Simulation payload member resolves outside its source: {name}")
             if installed.is_symlink() or installed.parent.is_symlink():
-                raise ValueError("Scene manifest must be a regular file in the scene directory")
-            target.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            staged_scene = stage_scene(resolved, expected, target)
-            continue
-        if installed.is_symlink() or installed.parent.is_symlink():
-            raise ValueError(f"Simulation payload member cannot be opened safely: {name}")
-        if path.is_relative_to(scene.parent):
-            raise ValueError("Simulation scene members are declared by the scene manifest")
-        data = resolved.read_bytes()
+                raise ValueError(f"Simulation payload member cannot be opened safely: {name}")
+            if path == scene:
+                target.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                staged_scene = stage_scene(resolved, expected, target)
+                continue
+            if path.is_relative_to(scene.parent):
+                raise ValueError("Simulation scene members are declared by the scene manifest")
+            data = resolved.read_bytes()
         if sha256(data).hexdigest() != expected:
             raise ValueError(f"Simulation payload digest mismatch: {name}")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -721,6 +821,24 @@ def qualify_managed_configuration(run, timeout, command, path, component):
     return checked
 
 
+def apply_assistant_descriptions(actions, skill, qualification):
+    if qualification.get("library_sha256") != skill["library"]["sha256"]:
+        raise ValueError("Assistant capability Library differs from the installed Skill Library")
+    methods = {(method["contract_id"], method["version"]): method
+               for method in qualification["task_methods"]}
+    fields = ("role", "applicable_scenario", "predispatch_information", "exit_condition")
+    for action in actions:
+        identity = action["contract_id"], action["method_version"]
+        steps = methods.get(identity, {}).get("steps", [])
+        contract = steps[0].get("contract", {}) if len(steps) == 1 else {}
+        if (len(steps) != 1 or steps[0]["entry_id"] != identity[0]
+                or (contract.get("id"), contract.get("version")) != identity
+                or any(not isinstance(contract.get(field), str) or not contract[field].strip()
+                       for field in fields)):
+            raise ValueError(f"Missing verified Assistant description for {identity[0]}")
+        action["assistant"] = {field: contract[field] for field in fields}
+
+
 def qualify_s2_host(run, timeout, skill_report, command, host_path):
     required = skill_report["s2_bridge_requirements"]
     offered = qualify_managed_configuration(run, timeout, command, host_path, "S2 Host")["s2_bridge_offer"]
@@ -755,7 +873,7 @@ def start_s2_host(runtime, resources, command, config, directory, identity):
 
 
 class Runtime:
-    OPTIONAL_SERVICES = {"realtime-relay": "Realtime voice"}
+    OPTIONAL_SERVICES = {"realtime-relay": "Realtime voice", "camera": "Simulation camera"}
 
     def __init__(self, run, state, startup_timeout, shutdown_timeout):
         self.run = run
@@ -857,10 +975,14 @@ def launch(profile):
     console_address = address(profile["console"]["port"])
     console_origin = f"http://{console_address}/"
     browser = desktop_browser(profile)
-    media_argv = console_media_arguments(profile["console"].get("media", []))
+    media = profile["console"].get("media", [])
+    media_argv = console_media_arguments(media)
     startup_timeout = milliseconds(profile["startup_timeout_ms"])
     shutdown_timeout = milliseconds(profile["shutdown_timeout_ms"])
     realtime = realtime_settings(profile)
+    camera = camera_provider_settings(profile)
+    if camera is not None and any(group[0] == "--camera-preview" for group in media):
+        raise ValueError("The simulation camera and an external camera cannot both supply the main image")
     identities = simulation_identities(profile, realtime, launch_browser=browser is not None)
     if identities and os.geteuid() != 0:
         raise ValueError("The simulation requires a supervisor for separate service UIDs")
@@ -869,11 +991,14 @@ def launch(profile):
     console_identity = identities.get("console")
     console_uid = None if console_identity is None else console_identity["user"]
     relay_identity = identities.get("relay")
+    camera_identity = identities.get("camera")
     control_uid = os.getuid() if control_identity is None else control_identity["user"]
     required_executables = ["control", "skill", "console"]
     if realtime is not None:
         required_executables.append("realtime_relay")
         credentials = realtime_credentials(realtime["credential_directory"], relay_identity["user"])
+    if camera is not None:
+        required_executables.append("camera_provider")
     if any(not Path(executables[name]).is_absolute() for name in required_executables):
         raise ValueError("The Simulation Profile requires absolute executable paths")
     allowed_cpus = os.sched_getaffinity(0)
@@ -888,6 +1013,11 @@ def launch(profile):
         resources.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run = Path(resources.enter_context(TemporaryDirectory(dir=base, prefix="ob-")))
+        control_runtime = run / "control-runtime"
+        stage_installed_control_runtime(Path(executables["control"]).resolve(strict=True), control_runtime)
+        env = snapshot_environment(run, control_runtime)
+        sys.path.insert(0, str(control_runtime))
+        resources.callback(sys.path.remove, str(control_runtime))
         if identities:
             group = control_identity["group"]
             share(state, group, 0o710)
@@ -904,10 +1034,11 @@ def launch(profile):
             service_directory(turn_state, console_identity, 0o700, exist_ok=True)
         staged_scene = stage_payload(profile, run)
         if identities:
-            for directory, _, files in os.walk(run / "payload"):
-                share(directory, group, 0o750)
-                for name in files:
-                    share(Path(directory) / name, group, 0o440)
+            for shared in (control_runtime, run / "payload"):
+                for directory, _, files in os.walk(shared):
+                    share(directory, group, 0o750)
+                    for name in files:
+                        share(Path(directory) / name, group, 0o440)
         observer_cpus = sorted(placement[2]) if placement is not None else None
         pose_reader_uid = os.getuid() if console_uid is None else console_uid
         control, skill, actions = project(
@@ -918,7 +1049,6 @@ def launch(profile):
         if "operator_joint" in profile:
             operator_argv = project_operator_joint(profile["operator_joint"], control, actions, run, console_uid)
         host = project_s2_host(profile, skill, run)
-        env = snapshot_environment(run)
         control_path, bounded_motion = qualify_motion_evidence(
             profile, control, skill, actions, run, startup_timeout, env,
         )
@@ -927,9 +1057,26 @@ def launch(profile):
                           if action["command"]["kind"] in ("manual_walk", "manual_transition")}
         if manual_actions and not operator_argv:
             raise ValueError("Manual motion requires the installed Console Control scope and idle timeout")
+        if host is not None or bounded_motion or manual_actions or realtime is not None:
+            skill_report = qualify_managed_configuration(
+                run, startup_timeout, [executables["skill"]], skill_path, "Skill Runtime",
+            )
+        if manual_actions:
+            methods = (skill_report.get("motion_qualification") or {}).get("task_methods", [])
+            approved = {method["contract_id"]: method["version"] for method in methods
+                        if method.get("manual_authorization_ms") is not None}
+            if approved != manual_actions:
+                raise ValueError("Console manual actions differ from the qualified Skill methods")
+        if realtime is not None:
+            apply_assistant_descriptions(actions, skill, skill_report.get("motion_qualification") or {})
         motion_path = write_json(run / "motion-actions.json", actions)
         model_path = run / "robot-preview.json"
         pose_socket = run / "control" / "snapshots.sock"
+        if camera is not None:
+            camera_binary, camera_path, camera_socket, camera_argv = qualify_camera_provider(
+                profile, control, run, console_origin, console_uid, camera_identity, startup_timeout, env,
+            )
+            media_argv.extend(camera_argv)
         console_argv = [
             executables["console"], console_address, skill["socket_path"], str(profile["console"]["io_timeout_ms"]),
             "--http-workers", str(profile["console"]["workers"]),
@@ -960,16 +1107,6 @@ def launch(profile):
         if realtime is not None:
             qualify_realtime(run, startup_timeout, executables["realtime_relay"], relay_path,
                              relay_uid, console_uid, relay_socket, console)
-        if host is not None or bounded_motion or manual_actions:
-            skill_report = qualify_managed_configuration(
-                run, startup_timeout, [executables["skill"]], skill_path, "Skill Runtime",
-            )
-        if manual_actions:
-            methods = (skill_report.get("motion_qualification") or {}).get("task_methods", [])
-            approved = {method["contract_id"]: method["version"] for method in methods
-                        if method.get("manual_authorization_ms") is not None}
-            if approved != manual_actions:
-                raise ValueError("Console manual actions differ from the qualified Skill methods")
         if host is not None:
             host_command, host_path, host_directory = host
             qualify_s2_host(run, startup_timeout, skill_report,
@@ -1013,7 +1150,7 @@ def launch(profile):
             "STATE_DIRECTORY": str(state / "skill"),
         }, identity=control_identity)
         runtime.wait(lambda: select.select([notify], [], [], 0)[0], "Skill Runtime")
-        skill_ready(notify, skill_process, control_uid)
+        service_ready(notify, skill_process, control_uid)
         if realtime is not None:
             runtime.start("realtime-relay", [
                 executables["realtime_relay"], "serve", "--config", relay_path,
@@ -1023,6 +1160,19 @@ def launch(profile):
         runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
         if console.stdout.readline().decode().strip() != console_origin:
             raise RuntimeError("Console did not report its configured loopback origin")
+        if camera is not None:
+            camera_notify_path = run / "camera.ready"
+            camera_notify = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            camera_notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            camera_notify.bind(str(camera_notify_path))
+            share(camera_notify_path, camera_identity["group"], 0o660)
+            camera_process = runtime.start("camera", [
+                camera_binary, "serve", "--config", camera_path,
+            ], env=env | {"NOTIFY_SOCKET": str(camera_notify_path)}, identity=camera_identity)
+            runtime.wait(lambda: select.select([camera_notify], [], [], 0)[0], "Simulation camera")
+            service_ready(camera_notify, camera_process, camera_identity["user"], "Simulation camera")
+            if not camera_socket.is_socket():
+                raise RuntimeError("Simulation camera did not open its configured stream")
         if browser is not None:
             browser_argv = [arg.replace("{profile}", str(run / "browser")) for arg in browser]
             browser_env = None
@@ -1042,9 +1192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
     args = parser.parse_args()
-    path = args.profile.resolve(strict=True)
-    profile = json.loads(path.read_bytes())
-    launch(resolve_profile_paths(profile, path.parent))
+    launch(load_profile(args.profile))
 
 
 if __name__ == "__main__":

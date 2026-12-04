@@ -12,6 +12,101 @@ pub const IMAGE_LIMIT: usize = 256 * 1024;
 pub const IMAGE_FRAME_LIMIT: usize = IMAGE_LIMIT + 1024;
 pub const SKILL_NAME_LIMIT: usize = 128;
 pub const TOOL: &str = "select_configured_skill";
+pub const SET_VELOCITY: &str = "set_walk_velocity";
+pub const STOP_WALK: &str = "stop_walk";
+pub const READ_STATUS: &str = "read_skill_status";
+pub const CANCEL_SKILL: &str = "cancel_skill";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillDescription {
+    pub name: String,
+    pub kind: String,
+    pub method_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<SkillContext>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillContext {
+    pub role: String,
+    pub applicable_scenario: String,
+    pub predispatch_information: String,
+    pub exit_condition: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkVelocity {
+    pub forward_mm_per_s: i32,
+    pub lateral_mm_per_s: i32,
+    pub yaw_mrad_per_s: i32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveWalk {
+    pub forward_mm_per_s: [i32; 2],
+    pub lateral_mm_per_s: [i32; 2],
+    pub yaw_mrad_per_s: [i32; 2],
+    pub adopted: WalkVelocity,
+}
+
+impl ActiveWalk {
+    pub fn contains(&self, target: &WalkVelocity) -> bool {
+        [
+            (self.forward_mm_per_s, target.forward_mm_per_s),
+            (self.lateral_mm_per_s, target.lateral_mm_per_s),
+            (self.yaw_mrad_per_s, target.yaw_mrad_per_s),
+        ]
+        .into_iter()
+        .all(|([min, max], value)| (min..=max).contains(&value))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRun {
+    pub skill_id: String,
+    pub phase: Option<String>,
+    pub walk: Option<ActiveWalk>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyObservation {
+    pub position_m: [f64; 3],
+    pub orientation_wxyz: [f64; 4],
+    pub projected_gravity: Option<[f64; 3]>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationContext {
+    pub input: String,
+    pub reply: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityContext {
+    pub skills: BTreeMap<String, SkillDescription>,
+    pub start_available: bool,
+    pub run: Option<ActiveRun>,
+    pub body: Option<BodyObservation>,
+    pub previous: Option<ConversationContext>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Motion {
+    Start { skill_id: String },
+    SetVelocity { target: WalkVelocity },
+    Stop,
+    Status,
+    Cancel,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
@@ -55,18 +150,19 @@ pub struct Resolve {
 #[serde(deny_unknown_fields)]
 pub struct Resolution {
     pub turn: Ticket,
-    pub selection: Option<SelectedSkill>,
+    pub selection: Option<SelectedMotion>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SelectedSkill {
+pub struct SelectedMotion {
     pub session_id: String,
     pub conversation_id: String,
     pub response_id: String,
     pub item_id: String,
     pub call_id: String,
-    pub skill_id: String,
+    pub context_revision: u32,
+    pub motion: Motion,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -88,10 +184,23 @@ pub struct Image {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Open { skills: BTreeMap<String, String> },
-    Retired { turn: Ticket },
-    Browser { request: Browser },
-    Image { request: Image },
+    Open {
+        context: Box<CapabilityContext>,
+    },
+    Update {
+        turn: Ticket,
+        revision: NonZeroU32,
+        context: Box<CapabilityContext>,
+    },
+    Retired {
+        turn: Ticket,
+    },
+    Browser {
+        request: Browser,
+    },
+    Image {
+        request: Image,
+    },
 }
 
 impl Command {

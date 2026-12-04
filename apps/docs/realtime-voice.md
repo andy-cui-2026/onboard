@@ -44,9 +44,9 @@ and do not use the relay during recovery.
 Use a private loopback Console listener. For a remote browser, publish the
 Console and its configured media routes through the approved HTTPS ingress.
 Open the Console from that secure origin. In **Assistant**, **Voice** starts
-off. Turn it on, allow microphone access, then speak when the panel shows **Listening**. The
-configured Realtime provider detects sentence endings, and the browser waits
-for the current reply and its audio before listening for the next sentence.
+off. Turn it on, allow microphone access, then speak when the panel shows **Listening**.
+The configured Realtime provider detects sentence endings. The browser waits for
+the current reply before listening for the next sentence.
 Turning **Voice** off releases the microphone immediately and leaves the last
 captions visible. Beside **Voice**, **You** shows the provider's transcription
 of the microphone input and **Assistant** shows the reply text or audio transcript.
@@ -59,27 +59,23 @@ The relay requires the provider to confirm voice activity detection and nested
 PCM settings for 16 kHz mono input and 24 kHz mono output before it accepts
 microphone audio. Missing or conflicting confirmations make the turn
 unavailable. The relay checks any output format reported at response creation
-and completion against the same PCM settings. The browser plays the reply.
-Speak one clear command to run an installed skill directly on the current
-target. The relay checks that the final input transcription and the single
-completed tool call identify the same installed skill in the same turn.
-Playback and caption rendering can continue while the run starts. Questions,
-quoted instructions, and missing or mismatched input leave the turn as a
-conversation. If the assistant asks for clarification, say the command in one sentence.
+and completion against the same PCM settings. In **Voice details**, turn on
+**Monitor audio** to hear the reply on this computer. The monitor defaults to
+off. Turning it off stops playback immediately while Voice continues to listen.
 
-| Skill | Example English command | Example Mandarin command |
-| --- | --- | --- |
-| Bipedal Walk | Start bipedal walk. | 双足向前走。 / 请用双足向前走。 |
-| Bipedal to Quadrupedal | Switch to all fours. | 切换到四足。 |
-| Quadrupedal Walk | Walk forward on all fours. | 四足向前走。 |
-| Quadrupedal to Bipedal | Switch to two legs. | 切换到双足。 |
+Speak naturally about what you want the robot to do. Assistant uses the current
+target's installed capabilities, their operating conditions and the current run
+to choose a skill, ask for clarification or reply. The relay requires the
+current turn's final input transcription and validates the identity, supported
+operation and arguments of its single completed tool call. Control checks the
+actual start pose when it receives the action.
 
-You can say **Start** or **Run** followed by a unique installed skill name.
-
-Watch **Skills** for the run result. Use **Run details** to check the original
-request. Each voice turn can submit at most one run. Turning **Voice** off
-prevents a pending selection from starting a new run. For an active Walk,
-**Stop** sets its speed to zero. **Cancel skill** withdraws the original run.
+**Voice details** links the model's action to its execution status. **Skills**
+shows the run result and **Run details** shows the original request. Turning
+**Voice** off prevents a pending selection from starting a run. While walking,
+ask Assistant to adjust speed, set the speed to zero, check progress or cancel.
+These operations use the current run. A zero speed retains the run for further
+adjustments, and cancel ends it through the original request.
 
 When **Voice** and the Assistant camera preview are both on, the page shows
 **Camera sharing on** while listening. It samples the visible **Laptop camera**
