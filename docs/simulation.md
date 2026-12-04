@@ -17,17 +17,25 @@ Use an x86-64 Linux host with glibc 2.35 or later, CPython 3.12 with
 the Python dependencies, four start profiles, the scene, and the matching
 Skill Libraries. It runs offline after download.
 
-Download `mujoco-runtime.tar.gz` from the [Linux v0.2.0 release](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.2.0).
-Run these commands in the download directory. The first check covers the
-archive. The second uses the `SHA256SUMS` inside the archive to verify its
-files. Keep the short installation path so the Unix socket names fit.
+Download `mujoco-runtime.tar.gz` from the
+[Onboard releases](https://github.com/mimicverse/onboard/releases) page. Use the
+SHA-256 shown in the notes for the release you downloaded. In the download
+directory, replace the placeholder below with that value. Keep the short
+installation path so the Unix socket names fit.
 
 ```sh
-printf '%s  %s\n' 0d14cfc6b60dd7358e4c18e2e409032908431d7c79f4d6b5123aa62521aa04a3 mujoco-runtime.tar.gz | sha256sum --check --strict &&
+archive_sha256='<SHA-256 from the release notes>'
+printf '%s  %s\n' "$archive_sha256" mujoco-runtime.tar.gz | sha256sum --check --strict &&
 install_parent=$(mktemp -d /var/tmp/m3.XXXXXX) &&
 chmod 0755 "$install_parent" &&
 tar -xzf mujoco-runtime.tar.gz -C "$install_parent" &&
-cd "$install_parent/onboard-simulation" &&
+cd "$install_parent/onboard-simulation"
+```
+
+From the extracted `onboard-simulation` directory, verify its files against the
+bundled `SHA256SUMS` and start the simulator:
+
+```sh
 sha256sum --check --strict SHA256SUMS &&
 install -d -m 0711 runtime &&
 python_bin=$(command -v python3.12) &&
@@ -94,10 +102,13 @@ For a ready-to-run installation, use the Linux runtime above.
 
 ## Build from source
 
+The instructions below cover the published Linux v0.2.0 build. For another
+release, use its build inputs and the source revisions in its `release.json`.
+
 Install Git, Bash, rustup, a C compiler and linker, GNU binutils, system
 development headers, and CPython 3.12 with pip, venv, and a shared library.
 Make sure `cargo` and `rustc` are on your PATH before changing `CARGO_HOME`.
-The release's byte-for-byte Control build used Rust/Cargo 1.93.1,
+The v0.2.0 byte-for-byte Control build used Rust/Cargo 1.93.1,
 CPython 3.12.14, GCC 15.2.0, GNU ld 2.46, and glibc 2.43.
 
 <a id="取得同版输入"></a>
@@ -136,7 +147,7 @@ Onboard checkout. The Python wheel lock is
 [requirements-linux-x86_64-cp312.txt](https://github.com/mimicverse/onboard-robot-control/blob/9feb21eeadd52b0a23caafe955162fe11961e683/simulation/mujoco/requirements-linux-x86_64-cp312.txt).
 Get MuJoCo Core and NumPy from PyPI with the hashes in that lock. Use the
 release's Actuator Model source archive to build the locked wheel. See the
-[Robot Control build guide](https://github.com/mimicverse/onboard-robot-control/blob/9feb21eeadd52b0a23caafe955162fe11961e683/README.md#linux-simulation-provider)
+[Robot Control build guide](https://github.com/mimicverse/onboard-robot-control/blob/28333a15b2e056790b1a86721ae2eca7ff2e36a3/README.md#linux-simulation-provider)
 for the original wheel and SDK preparation commands.
 
 <a id="从源码构建三个程序"></a>
@@ -352,7 +363,7 @@ Concurrent instances require separate state directories and loopback ports.
 | `executables` | Absolute or Profile-relative paths for bundled `control`, `skill`, and `console`. Set `realtime_relay` for Realtime voice. Use an absolute path for `s2_node` when configured. |
 | `browser` | Optional. Supply an argument array starting with the browser's absolute executable path. The launcher expands `{profile}` to a separate browser directory and appends the loopback URL. |
 | `console` | Loopback `port`, HTTP `workers`, and `io_timeout_ms`. A Motion Console needs at least three HTTP workers for regular requests, withdrawal, and device readback. |
-| `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. See the [Console guide](../apps/README.md) for argument order and units. |
+| `console.media` | Optional. Give each Console media option and its arguments as one string array. Use `--camera-preview` for the main image, `--tactile-preview` for each tactile image, `--tactile-state` for pressure and contact, and `--tactile-electrode` for electrode labels. Use absolute socket paths accessible to the Console. See the [Console guide](https://github.com/mimicverse/onboard/blob/3d8233be1bae9b62717796fc97ac7b80788cab43/apps/README.md) for argument order and units. |
 | `camera_provider` | Optional. Set `config` to a locked camera configuration under `payload/` and assign a dedicated service `uid`. Point `executables.camera_provider` to the matching `onboard-simulation-camera`. The launcher supplies the main image stream. Use `console.media` for other streams. |
 | `services` | Supply `control_uid`, `console_uid`, and the shared `service_gid` for joint control or Realtime. Set a distinct non-root `browser_uid` when this Profile starts a desktop browser with separate service identities. Run the supervising launcher with effective UID 0 when using separate identities. |
 | `payload` | Source `directory` and `sha256` map keyed by relative member path. Include the approved digest for `scene/scene.json`. The scene manifest inventories its own assets. Each configured model, manifest, and transition reference is referenced under `payload/`. |
@@ -381,7 +392,7 @@ Each axis has `home_rad`, `range_rad`, `max_speed_rad_s`, `max_torque_nm`,
 the passive response while Control checks velocity and torque for handback.
 
 When assembling a Linux runtime, copy the locked
-[`head-actuators-with-passive.json`](../simulation/inputs/head-actuators-with-passive.json)
+[`head-actuators-with-passive.json`](https://github.com/mimicverse/onboard/blob/3d8233be1bae9b62717796fc97ac7b80788cab43/simulation/inputs/head-actuators-with-passive.json)
 to `payload/gimbal/head-actuators-with-passive.json`. Set
 `operator_joint.head_axes` to that path and record its SHA-256 in each
 profile's `payload.sha256`. If the settings change, qualify each affected start
