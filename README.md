@@ -19,7 +19,7 @@ profile, a Skill Library, and the referenced models and geometry. See the
 
 ## Linux MuJoCo
 
-- [Run on Linux](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.2.0) to use the prebuilt x86-64 runtime with four start profiles and a local Web Console.
+- [Run on Linux](https://github.com/mimicverse/onboard/releases/latest) to use the prebuilt x86-64 runtime with four start profiles and a local Web Console.
 - [Standalone models](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.1.0) for URDF, MJCF, and ONNX archives.
 - [Build from source](docs/simulation.md#build-from-source) to compile the matching programs and launch the simulator with approved inputs.
 
