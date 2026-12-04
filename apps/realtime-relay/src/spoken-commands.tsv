@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+bipedal_walk	walk on two legs
+bipedal_walk	walk forward on two legs
+bipedal_walk	双足向前走
+bipedal_walk	双足往前走
+bipedal_walk	开始双足走
+bipedal_walk	开始双足行走
+bipedal_walk	用双脚向前走
+bipedal_walk	用双足向前走
+quadrupedal_walk	walk on all fours
+quadrupedal_walk	walk forward on all fours
+quadrupedal_walk	四足向前走
+quadrupedal_walk	四足往前走
+quadrupedal_walk	开始四足走
+quadrupedal_walk	开始四足行走
+quadrupedal_walk	用四肢向前走
+bipedal_to_quadrupedal	switch to all fours
+bipedal_to_quadrupedal	switch to quadrupedal
+bipedal_to_quadrupedal	切换到四足
+bipedal_to_quadrupedal	从双足切换到四足
+bipedal_to_quadrupedal	双足转四足
+quadrupedal_to_bipedal	switch to two legs
+quadrupedal_to_bipedal	switch to bipedal
+quadrupedal_to_bipedal	切换到双足
+quadrupedal_to_bipedal	从四足切换到双足
+quadrupedal_to_bipedal	四足转双足

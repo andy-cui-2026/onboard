@@ -1,0 +1,47 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<section class="panel" aria-labelledby="walk-title" id="walk-actions">
+  <h2 id="walk-title">Skills</h2>
+  <select id="walk-action" class="skill-list" aria-label="Skill" size="4" disabled></select>
+  <div class="action-row skill-actions">
+    <button id="walk-start" type="button" disabled>Run skill</button>
+    <button id="walk-speed-zero" class="stop-primary" type="button" hidden disabled>Stop</button>
+    <button id="walk-stop" class="secondary" type="button" hidden disabled>Cancel skill</button>
+  </div>
+  <p id="walk-status" class="notice run-status" role="status" hidden></p>
+  <section id="walk-speed" class="walk-speed" tabindex="0" aria-labelledby="walk-speed-title"
+      aria-describedby="walk-speed-keys" hidden>
+    <h3 id="walk-speed-title">Walk speed</h3>
+    <p id="walk-speed-keys">↑ ↓ Forward · ← → Turn · X Stop. Adjust speed to resume.</p>
+    <label for="walk-speed-forward">Forward (m/s)</label>
+    <input id="walk-speed-forward" type="range" step="any" disabled>
+    <output for="walk-speed-forward"></output>
+    <label for="walk-speed-lateral">Lateral (m/s)</label>
+    <input id="walk-speed-lateral" type="range" step="any" disabled>
+    <output for="walk-speed-lateral"></output>
+    <label for="walk-speed-yaw">Turn (rad/s)</label>
+    <input id="walk-speed-yaw" type="range" step="any" disabled>
+    <output for="walk-speed-yaw"></output>
+    <p id="walk-speed-adopted"></p>
+    <p id="walk-speed-status" role="status"></p>
+  </section>
+  <details class="panel-details">
+    <summary>Run details</summary>
+    <p id="walk-task-state" class="notice" hidden></p>
+    <p id="walk-stage" class="notice" hidden></p>
+    <p id="walk-handback" class="notice" hidden></p>
+    <p id="walk-diagnostic" class="notice" hidden></p>
+    <button id="walk-check-handback" class="secondary" type="button" hidden>Check device release</button>
+    <button id="walk-recover-release" class="secondary" type="button" hidden>Retry device release</button>
+    <form id="walk-text">
+      <label for="walk-command">Run a skill by name or ID</label>
+      <input id="walk-command" type="text" placeholder="Configured skill name or ID" autocomplete="off" required disabled>
+      <button id="walk-command-submit" class="secondary" type="submit" disabled>Run skill</button>
+    </form>
+    <button id="walk-recover" class="secondary" type="button" disabled>Check original request</button>
+    <ul id="walk-stage-history" aria-label="Original skill start receipts"></ul>
+    <button id="walk-retry" class="secondary" type="button" hidden>Retry original request</button>
+  </details>
+</section>
