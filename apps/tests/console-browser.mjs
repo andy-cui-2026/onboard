@@ -24,14 +24,19 @@ const checksManualWalk = scenario === "manual-walk" && (parameters.length === 1 
 const checksManualTransition = scenario === "manual-transition" && parameters.length === 1;
 const checksManualMotion = checksManualWalk || checksManualTransition;
 const checksHandbackRecovery = scenario === "handback-recovery" && parameters.length === 0;
+const checksVoiceMonitor = scenario === "voice-monitor";
 const checksCancelRecovery = scenario === "cancel-recovery" && parameters.length === 1
-  && ["confirmed", "unconfirmed", "mismatched", "lost-reply", "repeated", "pending", "busy-history"].includes(parameters[0]);
+  && ["confirmed", "unconfirmed", "mismatched", "lost-reply", "repeated", "pending", "busy-history", "read-failure",
+    "auto-confirmed", "auto-unconfirmed", "auto-hidden", "auto-no-continuation",
+    "auto-first-hidden", "auto-first-undispatched", "auto-first-lookup-busy", "auto-first-no-number",
+    "auto-first-ack-lost", "auto-first-hidden-ack-lost", "auto-first-retryable", "auto-first-wrong-number",
+    "auto-first-owner-lost"].includes(parameters[0]);
 const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const startupUrl = (await input.next()).value;
 assert.ok(browser && startupUrl && evidence);
-assert.ok(["choice", "observations", "observation-clock", "preview", "local-camera", "walk-task"].includes(scenario)
+assert.ok(["choice", "observations", "observation-clock", "preview", "local-camera", "walk-task", "skill-availability"].includes(scenario)
   || checksJog || checksRecorder || checksGimbal || checksTeachingScope || checksManualMotion
-  || checksHandbackRecovery || checksCancelRecovery
+  || checksHandbackRecovery || checksCancelRecovery || checksVoiceMonitor
   || ((scenario === "task" || checksControl) && parameters.length === 2));
 
 if (checksManualMotion) {
@@ -54,8 +59,10 @@ const profile = await mkdtemp(join(tmpdir(), "m3-console-browser-"));
 const processHandle = spawn(browser, [
   "--headless=new",
   ...(scenario === "board" ? ["--no-proxy-server", "--no-sandbox", "--disable-setuid-sandbox"] : []),
-  ...((["preview", "board"].includes(scenario) || checksManualMotion) ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : []),
-  ...(scenario === "local-camera" ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : []),
+  ...((["preview", "board", "jog-endpoints"].includes(scenario) || checksManualMotion)
+    ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : []),
+  ...(scenario === "local-camera" || checksVoiceMonitor
+    ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : []),
   "--disable-background-networking",
   "--disable-dev-shm-usage",
   "--no-first-run",
@@ -181,13 +188,160 @@ try {
     const retryState = confirmed ? "confirmed" : pending || reply === "mismatched" ? "pending" : "unconfirmed";
     const saved = () => evaluate('JSON.parse(sessionStorage.getItem("onboard-walk-original"))');
     const hasDetail = (detail) => evaluate(`${field("walk-handback")}.textContent.includes(${JSON.stringify(detail)})`);
+    const assertCancellationPending = async (inProgress = false) => {
+      assert.equal(await hasDetail(inProgress ? "Cancellation in progress." : "Cancellation is unconfirmed."), true);
+      assert.equal(await hasDetail("Device release confirmed."), false);
+      assert.equal(await evaluate(`${field("walk-handback")}.dataset.state`), undefined);
+      assert.equal(await evaluate(`${field("walk-status")}.textContent.includes("Device released.")`), false);
+      assert.equal((await saved()).pending, true);
+      assert.equal(await evaluate(`${field("walk-start")}.disabled`), true);
+    };
     await until(() => evaluate(`!${field("walk-stop")}.hidden && !${field("walk-stop")}.disabled`),
       "the original protected run's Cancel skill");
     await evaluate(`${field("walk-handback")}.closest("details").open = true`);
     await click("walk-stop");
+    if (reply.startsWith("auto-first-")) {
+      const request = { path: "/api/motion/cancel", original: [41, 56], after: null };
+      const acknowledged = reply !== "auto-first-undispatched";
+      const requests = reply === "auto-first-retryable" ? [request, request] : [request];
+      if (reply === "auto-first-hidden-ack-lost") {
+        await until(() => evaluate('typeof window.dropCancelReply === "function"'), "the first Cancel response in flight");
+        await evaluate(`Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange")); window.dropCancelReply();`);
+        await until(() => evaluate(`!${field("walk-retry")}.hidden`), "the unconfirmed reply while hidden");
+        assert.deepEqual(await evaluate("window.cancelAutoReads"), []);
+        await evaluate('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+      }
+      await until(() => hasDetail("Explicit cancellation 4 · pending"), "the numbered first cancellation");
+      await until(() => evaluate("window.cancelAutoReads.length > 1"), "read-only refresh of the first cancellation");
+      await assertCancellationPending(acknowledged);
+      if (reply === "auto-first-wrong-number") assert.equal(await hasDetail("Explicit cancellation 9"), false);
+      assert.equal(await hasDetail("Recovery release 2 · confirmed"), true);
+      assert.equal(await evaluate(`${field("walk-recover-release")}.hidden`), true);
+      assert.equal(await evaluate(`${field("walk-stop")}.disabled`), acknowledged);
+      assert.equal(await evaluate(`${field("walk-retry")}.hidden`), acknowledged);
+      assert.deepEqual(await evaluate("window.cancelWrites"), requests);
+      if (reply === "auto-first-hidden") {
+        await evaluate(`Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"))`);
+        const reads = await evaluate("window.cancelAutoReads");
+        await evaluate('window.cancelAutoPhase = "confirmed"');
+        await delay(6200);
+        assert.deepEqual(await evaluate("window.cancelAutoReads"), reads);
+        assert.equal((await saved()).pending, true);
+        await evaluate('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+      } else if (reply === "auto-first-undispatched") {
+        await until(() => evaluate(`!${field("walk-retry")}.hidden && !${field("walk-retry")}.disabled`),
+          "the original request retry for an undispatched cancellation");
+        await click("walk-retry");
+      } else if (reply === "auto-first-owner-lost") {
+        await evaluate('window.cancelAutoPhase = "not-dispatched"');
+        await until(() => evaluate(`!${field("walk-retry")}.hidden && !${field("walk-retry")}.disabled`),
+          "an original request retry after its dispatch can no longer be verified");
+        await assertCancellationPending();
+        assert.deepEqual(await evaluate("window.cancelWrites"), requests);
+      } else if (reply === "auto-first-lookup-busy") {
+        const bound = await saved();
+        await evaluate("window.cancelOriginalBusy = true");
+        await click("walk-recover");
+        await until(() => evaluate(`window.cancelOriginalBusyReplies === 1 && !${field("walk-recover")}.disabled`),
+          "the original request lookup to return 429");
+        assert.deepEqual(await saved(), bound);
+        await assertCancellationPending(acknowledged);
+      }
+      await evaluate('window.cancelAutoPhase = "confirmed"');
+      await until(() => hasDetail("Explicit cancellation 4 · confirmed"), "confirmation of the original cancellation number");
+      assert.equal(await hasDetail("Cancellation confirmed."), true);
+      assert.equal((await saved()).pending, false);
+      assert.equal(await evaluate(`${field("walk-start")}.disabled`), false);
+      const writes = await evaluate("window.cancelWrites");
+      assert.deepEqual(writes, reply === "auto-first-undispatched" ? [request, request] : requests);
+      await screenshot("cancel-recovery.png");
+      await writeFile(join(evidence, "cancel-recovery.json"),
+        JSON.stringify({ writes, reads: await evaluate("window.cancelAutoReads") }, null, 2));
+      return;
+    }
     await until(() => hasDetail("Explicit cancellation 4 · unconfirmed"), "the first cancellation receipt");
     assert.equal((await saved()).pending, true);
-    assert.equal(await hasDetail("Device release confirmed."), true);
+    if (reply.startsWith("auto-")) {
+      if (reply !== "auto-no-continuation") {
+        await until(() => hasDetail("Cancellation retry 5 · pending"), "the recorded continuation");
+      }
+      if (reply === "auto-no-continuation") {
+        await delay(6200);
+        const reads = await evaluate("window.cancelAutoReads");
+        assert.ok(reads.length > 1);
+        assert.ok(reads.every(phase => phase === "awaiting-registration"));
+        await delay(1200);
+        assert.deepEqual(await evaluate("window.cancelAutoReads"), reads);
+        assert.equal((await saved()).pending, true);
+        assert.equal(await evaluate(field("walk-check-handback") + ".hidden"), false);
+      } else if (reply === "auto-hidden") {
+        await evaluate(`Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"))`);
+        const reads = await evaluate("window.cancelAutoReads");
+        await evaluate('window.cancelAutoPhase = "confirmed"');
+        await delay(6200);
+        assert.deepEqual(await evaluate("window.cancelAutoReads"), reads);
+        assert.equal((await saved()).pending, true);
+        await evaluate('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+        await until(() => hasDetail("Cancellation retry 5 · confirmed"), "confirmation after becoming visible");
+        assert.equal((await saved()).pending, false);
+        assert.equal(await evaluate(field("walk-start") + ".disabled"), false);
+      } else {
+        if (reply === "auto-confirmed") {
+          await evaluate("window.cancelAutoReleased = true");
+          await until(() => hasDetail("Recovery release 3 · confirmed"), "ordinary release during the pending reset");
+          assert.equal(await hasDetail("Cancellation retry 5 · pending"), true);
+          await assertCancellationPending();
+          await screenshot("cancel-pending-ordinary-release.png");
+          await evaluate('window.cancelAutoPhase = "busy"');
+          await until(() => hasDetail("Another task request is in progress."), "a transient read failure");
+          assert.equal(await hasDetail("Explicit cancellation 4 · unconfirmed"), true);
+        }
+        const state = reply === "auto-confirmed" ? "confirmed" : "unconfirmed";
+        await evaluate(`window.cancelAutoPhase = ${JSON.stringify(state)}`);
+        await until(() => hasDetail(`Cancellation retry 5 · ${state}`), "an automatic read of the settled attempt");
+        assert.equal((await saved()).pending, state !== "confirmed");
+        assert.equal(await evaluate(field("walk-start") + ".disabled"), state !== "confirmed");
+        assert.equal(await evaluate(field("walk-recover-release") + ".hidden"), state === "confirmed");
+        if (state === "confirmed") assert.equal(await hasDetail("Cancellation confirmed."), true);
+        const reads = await evaluate("window.cancelAutoReads");
+        await delay(1200);
+        assert.deepEqual(await evaluate("window.cancelAutoReads"), reads);
+      }
+      assert.equal(await hasDetail("Explicit cancellation 4 · unconfirmed"), true);
+      const writes = await evaluate("window.cancelWrites");
+      assert.deepEqual(writes, [{ path: "/api/motion/cancel", original: [41, 56], after: null }]);
+      await screenshot("cancel-recovery.png");
+      await writeFile(join(evidence, "cancel-recovery.json"),
+        JSON.stringify({ writes, reads: await evaluate("window.cancelAutoReads") }, null, 2));
+      return;
+    }
+    if (reply === "read-failure") {
+      const originalReceipt = "Explicit cancellation 4 · unconfirmed";
+      await until(() => hasDetail("Device release could not be checked."), "the failed release read");
+      assert.equal(await hasDetail("Task Runtime is unavailable."), true);
+      assert.equal(await evaluate(field("walk-recover-release") + ".hidden"), true);
+      assert.equal(await evaluate(field("walk-start") + ".disabled"), true);
+      await evaluate("window.cancelReadStatus = 429");
+      await click("walk-recover");
+      await until(() => hasDetail("Another task request is in progress."), "the original Task lookup and busy release read");
+      assert.equal(await hasDetail(originalReceipt), true);
+      await evaluate("window.cancelReadStatus = 200");
+      await click("walk-check-handback");
+      await until(() => hasDetail("Cancellation retry 5 · unconfirmed"), "the authoritative release readback");
+      assert.equal(await hasDetail(originalReceipt), true);
+      await assertCancellationPending();
+      assert.equal(await evaluate(field("walk-recover-release") + ".hidden"), true);
+      assert.equal((await saved()).pending, true);
+      const writes = await evaluate("window.cancelWrites");
+      assert.deepEqual(writes, [{ path: "/api/motion/cancel", original: [41, 56], after: null }]);
+      await screenshot("cancel-recovery.png");
+      await writeFile(join(evidence, "cancel-recovery.json"), JSON.stringify({ writes }, null, 2));
+      return;
+    }
+    await assertCancellationPending();
     await until(() => evaluate(`!${field("walk-recover-release")}.disabled
       && !${field("walk-recover-release")}.hidden`), "the original execution's Retry device release");
     assert.deepEqual(await evaluate("window.cancelWrites"), [{ path: "/api/motion/cancel", original: [41, 56], after: null }]);
@@ -197,6 +351,8 @@ try {
       && (await saved()).pending === !confirmed, "readback of the same execution after retry");
     assert.equal(await hasDetail("Explicit cancellation 4 · unconfirmed"), true);
     assert.equal(await hasDetail("Recovery release 3 · confirmed"), true);
+    if (confirmed) assert.equal(await hasDetail("Cancellation confirmed."), true);
+    else await assertCancellationPending();
     const writes = [
       { path: "/api/motion/cancel", original: [41, 56], after: null },
       { path: "/api/motion/recover-handback/1", original: [41, 56], after: "4" },
@@ -254,6 +410,121 @@ try {
       original: await saved(), writes: await evaluate("window.cancelWrites"), reads: await evaluate("window.cancelReads"),
       detail: await evaluate(`${field("walk-handback")}.innerText`),
     }, null, 2));
+  }
+
+  async function verifySkillAvailability() {
+    const snapshot = () => evaluate(`({
+      service: ${field("connection")}.textContent,
+      skills: ${field("walk-action")}.options.length,
+      start: !${field("walk-start")}.disabled,
+      command: !${field("walk-command-submit")}.disabled,
+      motor: !${field("jog-position")}.disabled,
+      stop: !${field("walk-speed-zero")}.hidden && !${field("walk-speed-zero")}.disabled,
+      cancel: !${field("walk-stop")}.hidden && !${field("walk-stop")}.disabled,
+      checkOriginal: !${field("walk-recover")}.disabled,
+    })`);
+    await until(async () => {
+      const page = await snapshot();
+      return page.skills === 4 && page.motor && page;
+    }, "the configured skills and motor limits");
+    const offline = await snapshot();
+    assert.deepEqual(offline, { service: "Unavailable", skills: 4, start: false, command: false,
+      motor: true, stop: false, cancel: false, checkOriginal: false });
+    await click("walk-start");
+    await evaluate(`${field("walk-text")}.requestSubmit();
+      runVoiceSkill("fixture-turn", () => true);`, true);
+    assert.deepEqual(await evaluate("window.skillServiceReplay.writes"), []);
+    await evaluate("window.skillServiceReplay.online = true");
+    await until(async () => (await snapshot()).start, "normal skill start after preflight recovers");
+    await evaluate(`${field("walk-action")}.selectedIndex = 0;
+      ${field("walk-action")}.dispatchEvent(new Event("change"));`);
+    await evaluate(`window.skillServiceReplay.holdPreflight = true;
+      document.dispatchEvent(new Event("visibilitychange"));`);
+    await until(() => evaluate('typeof window.skillServiceReplay.releasePreflight === "function"'),
+      "an earlier successful preflight awaiting its reply");
+    const preflights = await evaluate("window.skillServiceReplay.statuses.length");
+    await evaluate("window.skillServiceReplay.online = false");
+    await click("walk-start");
+    await text("connection", "Unavailable");
+    assert.deepEqual(await snapshot(), offline);
+    await evaluate("window.skillServiceReplay.releasePreflight()");
+    await click("walk-start");
+    await until(() => evaluate(`window.skillServiceReplay.statuses.length > ${preflights}
+      && window.skillServiceReplay.statuses.at(-1) === 503`), "the read-only retry after the failed Prepare");
+    assert.deepEqual(await evaluate("window.skillServiceReplay.writes"), ["/api/motion/prepare"]);
+    assert.deepEqual(await evaluate("window.skillServiceReplay.prepareStatuses"), [503]);
+    await evaluate("window.skillServiceReplay.online = true");
+    await until(async () => (await snapshot()).start, "preflight recovery after the failed Prepare");
+    await click("walk-start");
+    await until(async () => (await snapshot()).stop, "the adopted speed controls");
+    await evaluate(`window.skillServiceReplay.online = false;
+      document.dispatchEvent(new Event("visibilitychange"));`);
+    await text("connection", "Unavailable");
+    const running = await snapshot();
+    assert.deepEqual(running, { ...offline, motor: true, stop: true, cancel: true, checkOriginal: true });
+    const { writes, statuses, prepareStatuses } = await evaluate("window.skillServiceReplay");
+    assert.deepEqual(writes, ["/api/motion/prepare", "/api/motion/prepare", "/api/motion/submit"]);
+    assert.deepEqual(prepareStatuses, [503, 200]);
+    assert.deepEqual([...new Set(statuses)], [503, 200]);
+    assert.equal(statuses.at(-1), 503);
+    await writeFile(join(evidence, "skill-availability.json"),
+      JSON.stringify({ offline, running, writes, statuses, prepareStatuses }, null, 2));
+  }
+
+  async function verifyVoiceMonitor() {
+    const press = (id) => send("Runtime.evaluate", { expression: `${field(id)}.click()`, userGesture: true });
+    const snapshot = () => evaluate("window.voiceMonitorReplay");
+    const pressed = (id, value) => evaluate(`${field(id)}.getAttribute("aria-pressed") === "${value}"`);
+    await evaluate(`${field("voice-monitor")}.closest("details").open = true`);
+    assert.equal(await pressed("voice-open", false), true);
+    assert.equal(await pressed("voice-monitor", false), true);
+    await press("voice-open");
+    await until(() => evaluate("voiceMonitorReplay.inputs.includes(1)"), "the first microphone turn");
+    await evaluate("voiceMonitorReplay.complete = 1");
+    await until(() => evaluate("voiceMonitorReplay.inputs.includes(2)"), "the next microphone turn while audio is muted");
+    await text("voice-you", "Input 1");
+    await text("voice-assistant", "Output 1");
+    assert.equal((await snapshot()).playbacks, 0);
+
+    await press("voice-monitor");
+    await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "local playback enabled");
+    assert.equal(await pressed("voice-open", true), true);
+    await evaluate("voiceMonitorReplay.complete = 2");
+    await until(async () => (await snapshot()).playbacks > 0, "the second reply on the local audio player");
+    await text("voice-action", "bipedal_walk");
+    await until(() => evaluate(`${field("voice-execution")}.textContent.includes("Task 101")`),
+      "the same turn's accepted task");
+    assert.equal((await snapshot()).opens, 2);
+    await press("voice-monitor");
+    assert.equal(await pressed("voice-monitor", false), true);
+    assert.equal(await pressed("voice-open", true), true);
+    await until(async () => (await snapshot()).stopped > 0, "the playing audio stopping");
+    await until(() => evaluate("voiceMonitorReplay.inputs.includes(3)"), "microphone listening after monitor mute");
+    await text("voice-you", "Input 2");
+    await text("voice-assistant", "Output 2");
+
+    await press("voice-monitor");
+    await until(() => evaluate('voiceMonitorReplay.output?.state === "running"'), "the next local playback context");
+    await evaluate("voiceMonitorReplay.complete = 3");
+    await until(async () => (await snapshot()).playbacks === 2, "the third reply scheduled before an output suspension");
+    await evaluate("voiceMonitorReplay.output.suspend()", true);
+    await until(() => evaluate("voiceMonitorReplay.inputs.includes(4)"), "the microphone opening a turn while output is suspended");
+    assert.equal(await pressed("voice-monitor", true), true);
+    assert.ok((await snapshot()).stopped >= 2);
+    await evaluate("voiceMonitorReplay.output.resume()", true);
+    assert.equal(await pressed("voice-open", true), true);
+    await press("voice-monitor");
+
+    const { opens, playbacks, stopped, writes } = await snapshot();
+    assert.equal(opens, 4);
+    assert.equal(playbacks, 2);
+    assert.deepEqual(writes, ["/api/motion/prepare", "/api/motion/submit"]);
+    await press("voice-open");
+    await until(() => evaluate('voiceMonitorReplay.track.readyState === "ended"'), "the mic stopping with Voice");
+    await writeFile(join(evidence, "voice-monitor.json"), JSON.stringify({ opens, playbacks, stopped, writes }, null, 2));
+    await checkNarrowLayout();
+    await evaluate(`${field("assistant")}.scrollIntoView({ block: "center" })`);
+    await screenshot("voice-monitor.png");
   }
 
   async function verifyWalkTask() {
@@ -468,7 +739,7 @@ try {
     if (simulateExpiredCancel) {
       await until(async () => {
         const { wrongOwner } = await manualMotionReadback();
-        return wrongOwner && await evaluate(`${field("walk-handback")}.textContent.startsWith("Device release confirmed.")
+        return wrongOwner && await evaluate(`${field("walk-handback")}.textContent.startsWith("Cancellation is unconfirmed.")
           && !${field("walk-recover")}.disabled`);
       }, "ordinary handback after the explicit Cancel response was lost", 15000);
       assert.equal((await retainedManualRun()).pending, true);
@@ -903,8 +1174,11 @@ try {
   async function verifyJogEndpoints() {
     const limits = JSON.parse(parameters[0]);
     const refresh = parameters[1] === "refresh";
+    const measurements = parameters[2] && JSON.parse(parameters[2]);
     const slider = field("jog-position");
     const picker = field("jog-joint");
+    const display = value => value.toFixed(3).replace(/^-0\.000$/, "0.000");
+    if (measurements) await checkNarrowLayout();
     await evaluate(`{
       const fetchConsole = window.fetch;
       window.positionRequests = [];
@@ -915,7 +1189,8 @@ try {
         const position = typeof path === "string" && path.startsWith("/api/control/jog/position/")
           && options.method === "POST";
         const request = position ? { number: path.split("/").at(-1), joint: ${picker}.value,
-          body: JSON.parse(options.body), raw: window.lastRangeInput, displayed: ${field("jog-target")}.textContent } : undefined;
+          body: JSON.parse(options.body), raw: window.lastRangeInput, displayed: ${field("jog-target")}.textContent,
+          range: ${field("jog-range")}.textContent, measured: ${field("jog-measured")}.textContent } : undefined;
         const reply = await fetchConsole.apply(this, arguments);
         if (request) window.positionRequests.push({ ...request, reply: await reply.clone().json() });
         return reply;
@@ -953,7 +1228,7 @@ try {
       readback.push(receipt);
       await writeFile(join(evidence, "jog-endpoints.json"), JSON.stringify(readback, null, 2));
       assert.equal(receipt.body, expected);
-      assert.equal(receipt.displayed, expected.toFixed(3));
+      assert.equal(receipt.displayed, display(expected));
       assert.ok(["Adopted", "AlreadySatisfied"].includes(receipt.reply.Submitted?.axes[0]?.adoption));
       return receipt;
     };
@@ -965,10 +1240,13 @@ try {
         await text("control-status", "Motor range changed. Check the range and adjust again.");
         assert.deepEqual(await evaluate("window.positionRequests"), []);
       }
-      assert.deepEqual(await evaluate(`[Number(${slider}.min), Number(${slider}.max)]`), [min, max]);
+      assert.deepEqual(await evaluate(`[Number(${slider}.min), Number(${slider}.max), ${slider}.step]`), [min, max, "any"]);
+      await text("jog-range", `${display(min)} … ${display(max)} rad`);
+      if (measurements) await text("jog-measured", measurements[joint]);
       for (const [side, expected] of [["max", max], ["min", min]]) {
         assert.equal((await check(joint, expected, () => drag(side))).raw.trusted, true);
       }
+      if (measurements) await screenshot(`${joint}-narrow.png`);
       await check(joint, 0.125, () => evaluate(`{
         ${slider}.value = "0.125";
         ${slider}.dispatchEvent(new Event("input"));
@@ -997,18 +1275,19 @@ try {
       const cameraSwitch = ${field(toggle)}.getBoundingClientRect();
       ({
         sideBySide: camera.left >= voice.right && camera.top === voice.top,
-        stacked: camera.top >= voice.bottom,
+        alignedSwitches: cameraSwitch.left >= voiceSwitch.right && cameraSwitch.top === voiceSwitch.top,
         equalSwitches: voiceSwitch.width === cameraSwitch.width && voiceSwitch.height === cameraSwitch.height,
       });
     }`);
+    const expected = { sideBySide: true, alignedSwitches: true, equalSwitches: true };
     await send("Emulation.setDeviceMetricsOverride", {
       width: 1240, height: 900, deviceScaleFactor: 1, mobile: false,
     });
-    assert.deepEqual(await layout(), { sideBySide: true, stacked: false, equalSwitches: true });
+    assert.deepEqual(await layout(), expected);
     await evaluate(`${field("assistant")}.scrollIntoView({ block: "center" })`);
     await screenshot("assistant-camera-desktop.png");
     await checkNarrowLayout();
-    assert.deepEqual(await layout(), { sideBySide: false, stacked: true, equalSwitches: true });
+    assert.deepEqual(await layout(), expected);
     await evaluate(`${field("assistant")}.scrollIntoView({ block: "center" })`);
     await screenshot("assistant-camera-narrow.png");
   }
@@ -1232,7 +1511,7 @@ try {
       assert.equal(JSON.parse(receipt).GimbalSubmitted.adoption, "Adopted");
       submissions[action] = { number, receipt };
       if (action === "relative") {
-        await text("observation-gimbal-pose", "Yaw 5° · Pitch -2° (calibration alignment) · Yaw rate 1.25°/s");
+        await text("observation-gimbal-pose", "Yaw 5.000° · Pitch -2.000° (calibration alignment) · Yaw rate 1.250°/s");
       }
     }
     await evaluate(`${field("control-number")}.value = "41"`);
@@ -1316,6 +1595,7 @@ try {
         const original = [41, 56];
         const run = { task_id: 101, revision: 1, goal: "Walk", state: "Interrupted", choices: [], executions: [1, 2] };
         const testReply = ${JSON.stringify(parameters[0])};
+        const firstPending = testReply.startsWith("auto-first-");
         const confirmed = testReply === "confirmed" || testReply === "lost-reply";
         const first = { number: "4", state: "unconfirmed", evidence: "First cancellation did not confirm handback." };
         const pending = testReply === "pending";
@@ -1327,6 +1607,14 @@ try {
         }));
         window.cancelWrites = [];
         window.cancelReads = [];
+        window.cancelReadStatus = 503;
+        window.cancelAutoReads = [];
+        window.cancelOriginalBusyReplies = 0;
+        window.cancelAutoReleased = firstPending;
+        window.cancelAutoPhase = ["auto-unconfirmed", "auto-no-continuation"].includes(testReply)
+          ? "awaiting-registration" : testReply === "auto-first-hidden" ? "older-read" : "pending";
+        if (testReply === "auto-first-undispatched") window.cancelAutoPhase = "not-dispatched";
+        if (testReply === "auto-first-wrong-number") window.cancelAutoPhase = "wrong-number";
         let cancelled = false;
         const retries = [];
         let holdHistory = repeated;
@@ -1334,8 +1622,49 @@ try {
         window.fetch = async (input, options) => {
           const path = new URL(input, location.href).pathname;
           if (path === "/api/preflight") return reply({ principal: "fixture", generation: 1 });
-          if (path === "/api/original/submission") return reply(run);
+          if (path === "/api/original/submission") {
+            if (!window.cancelOriginalBusy) return reply(run);
+            window.cancelOriginalBusyReplies++;
+            return new Response(JSON.stringify({ detail: "Original request lookup is busy." }), { status: 429 });
+          }
           if (path === "/api/task-handbacks/101") {
+            if (testReply.startsWith("auto-") && cancelled) {
+              const phase = window.cancelAutoPhase;
+              window.cancelAutoReads.push(phase);
+              if (phase === "busy") return new Response(
+                JSON.stringify({ detail: "Another task request is in progress." }), { status: 429 });
+              if (phase === "awaiting-registration" && testReply !== "auto-no-continuation") {
+                window.cancelAutoPhase = "pending";
+              } else if (phase === "older-read") {
+                window.cancelAutoPhase = "pending";
+              }
+              const cancellationSettled = phase === "confirmed";
+              const released = window.cancelAutoReleased;
+              const recovery = released ? { number: firstPending ? "2" : "3", handed_back: true } : null;
+              const state = phase === "not-dispatched" ? "pending" : phase;
+              const canRecover = !firstPending && !cancellationSettled;
+              return reply({ task_id: 101, settled: released || cancellationSettled, executions: [
+                { execution_id: 1, grant_owner: 1, status: released ? "Handback confirmed" : "Handback unconfirmed",
+                  release_recorded: true, recovery,
+                  acquisition: released ? { handed_back: true } : null,
+                  cancel: phase === "wrong-number" ? { number: "9", state: "confirmed" }
+                    : phase === "older-read" ? null : firstPending
+                    ? { number: "4", state, accepted: phase === "pending" } : first,
+                  cancel_retry: firstPending || phase === "awaiting-registration" ? null : { number: "5", state },
+                  handback_recovery_status: canRecover ? "ready" : null, recover_execution: canRecover ? "1" : null,
+                  after_cancel_release: canRecover ? phase === "unconfirmed" ? "5" : "4" : null },
+              ] });
+            }
+            if (testReply === "read-failure" && cancelled) {
+              const status = window.cancelReadStatus;
+              if (status !== 200) return new Response(JSON.stringify({
+                detail: status === 429 ? "Another task request is in progress." : "Task Runtime is unavailable.",
+              }), { status });
+              return reply({ task_id: 101, settled: false, executions: [
+                { execution_id: 1, grant_owner: 1, status: "Handback unconfirmed", release_recorded: true,
+                  cancel: first, cancel_retry: retry, handback_recovery_status: "waiting_for_control" },
+              ] });
+            }
             const resuming = pending && retries.at(-1)?.state === "pending";
             const previous = resuming ? first : retries.at(-1) ?? first;
             const ready = cancelled && (!retries.length || resuming || (repeated && retries.length === 1));
@@ -1363,6 +1692,22 @@ try {
             cancelWrites.push({ path, original: Array.from(options.body), after });
             if (path === "/api/motion/cancel") {
               cancelled = true;
+              if (firstPending) {
+                if (testReply === "auto-first-ack-lost") throw new TypeError("The cancellation reply was lost.");
+                if (testReply === "auto-first-hidden-ack-lost") {
+                  await new Promise(resolve => { window.dropCancelReply = resolve; });
+                  throw new TypeError("The cancellation reply was lost while the page was hidden.");
+                }
+                if (testReply === "auto-first-no-number") return reply({ ...run, cancel: { state: "pending" } });
+                if (testReply === "auto-first-retryable" && cancelWrites.length === 1) {
+                  return new Response(JSON.stringify({ disposition: "PendingReconciliation" }), { status: 422 });
+                }
+                if (testReply === "auto-first-undispatched" && cancelWrites.length > 1) {
+                  window.cancelAutoPhase = "confirmed";
+                  throw new TypeError("The original cancellation retry reply was lost.");
+                }
+                return reply({ ...run, cancel: { number: "4", state: "pending", accepted: testReply !== "auto-first-undispatched" } });
+              }
               return reply({ ...run, cancel: first });
             }
             if (!path.endsWith("/1")) return new Response(null, { status: 409 });
@@ -1432,6 +1777,113 @@ try {
           window.previewAssistantRequests.push(path);
         }
         return fetchConsole.apply(this, arguments);
+      };
+    ` });
+  }
+  if (scenario === "skill-availability") {
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const fetchConsole = window.fetch.bind(window);
+      window.skillServiceReplay = { online: false, statuses: [], writes: [], prepareStatuses: [] };
+      const task = { task_id: 101, revision: 1, goal: "Walk", state: "Active", choices: [], executions: [1], next_step: 1 };
+      const reply = body => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+      let skill;
+      window.fetch = async (input, options) => {
+        const path = new URL(input, location.href).pathname;
+        if (path === "/api/preflight") {
+          const response = skillServiceReplay.online
+            ? reply({ principal: "fixture", generation: 1 }) : await fetchConsole(input, options);
+          if (skillServiceReplay.holdPreflight) {
+            skillServiceReplay.holdPreflight = false;
+            await new Promise(resolve => { skillServiceReplay.releasePreflight = resolve; });
+          }
+          skillServiceReplay.statuses.push(response.status);
+          return response;
+        }
+        if (path.startsWith("/api/motion/") && options?.method === "POST") skillServiceReplay.writes.push(path);
+        if (path === "/api/motion/prepare") {
+          if (!skillServiceReplay.online) {
+            const response = await fetchConsole(input, options);
+            skillServiceReplay.prepareStatuses.push(response.status);
+            return response;
+          }
+          skillServiceReplay.prepareStatuses.push(200);
+          skill = options.body;
+          return reply({ original: [41, 56], request: [61, 63], manual: true, session: "fixture", heartbeat_ms: 60000 });
+        }
+        if (path === "/api/motion/submit" || path === "/api/original/submission" || path === "/api/tasks/101") {
+          return reply(task);
+        }
+        if (path === "/api/task-handbacks/101") {
+          const axes = ["forward_m_per_s", "lateral_m_per_s", "yaw_rad_per_s"];
+          return reply({ task_id: 101, settled: false, executions: [{ execution_id: 1, grant_owner: 1, locomotion: {
+            mode: skill, grant: "1", device_generation: "2", phase: "Walking",
+            walk_control: Object.fromEntries(axes.map(axis => [axis, [-0.4, 0.4]])),
+            last_adoption: { number: "3", transaction: { request: "3", generation: "2" },
+              commanded_velocity: { forward_m_per_s: 0.1, lateral_m_per_s: 0, yaw_rad_per_s: 0 } },
+          } }] });
+        }
+        return fetchConsole(input, options);
+      };
+    ` });
+  }
+  if (checksVoiceMonitor) {
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const fetchConsole = window.fetch.bind(window);
+      const getMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      const start = AudioBufferSourceNode.prototype.start;
+      const stop = AudioBufferSourceNode.prototype.stop;
+      const Audio = window.AudioContext;
+      const replay = window.voiceMonitorReplay = { opens: 0, inputs: [], complete: 0, playbacks: 0, stopped: 0, writes: [] };
+      navigator.mediaDevices.getUserMedia = async (options) => {
+        const stream = await getMedia(options);
+        replay.track = stream.getAudioTracks()[0];
+        return stream;
+      };
+      window.AudioContext = class extends Audio {
+        constructor(options) {
+          super(options);
+          if (!options) replay.output = this;
+        }
+      };
+      AudioBufferSourceNode.prototype.start = function (...args) {
+        replay.playbacks++;
+        return start.apply(this, args);
+      };
+      AudioBufferSourceNode.prototype.stop = function (...args) {
+        replay.stopped++;
+        return stop.apply(this, args);
+      };
+      const sentAudio = new Set();
+      const samples = Int16Array.from({ length: 4800 }, (_, i) => 400 * Math.sin(i * Math.PI / 12));
+      const audio = btoa(String.fromCharCode(...new Uint8Array(samples.buffer)));
+      const reply = body => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+      const task = { task_id: 101, revision: 1, goal: "Walk", state: "Active", choices: [], executions: [], next_step: 1 };
+      window.fetch = async (input, options) => {
+        const path = new URL(input, location.href).pathname;
+        if (path === "/api/preflight") return reply({ principal: "fixture", generation: 1 });
+        if (path === "/api/realtime") {
+          const { operation, turn } = JSON.parse(options.body);
+          if (operation === "open") return reply({ state: "connecting", turn: String(++replay.opens) });
+          if (operation === "update") return reply({});
+          const number = Number(turn);
+          if (operation === "cancel") return reply({ state: "closed" });
+          if (operation === "audio") {
+            replay.inputs.push(number);
+            return reply({ state: "listening" });
+          }
+          if (number > replay.complete) return reply({ state: "listening" });
+          const playback = sentAudio.has(number) ? undefined : audio;
+          sentAudio.add(number);
+          return reply({ state: "complete",
+            motion: number === 2 ? { kind: "start", skill_id: "bipedal_walk" } : undefined,
+            context_revision: number === 2 ? 0 : undefined,
+            input_transcript: "Input " + number, assistant_text: "Output " + number,
+            audio: playback, audio_pending: true, transcript_pending: false });
+        }
+        if (path.startsWith("/api/motion/") && options?.method === "POST") replay.writes.push(path);
+        if (path === "/api/motion/prepare") return reply({ original: [41, 56], request: [61, 63] });
+        if (path === "/api/motion/submit" || path === "/api/original/submission" || path === "/api/tasks/101") return reply(task);
+        return fetchConsole(input, options);
       };
     ` });
   }
@@ -1535,10 +1987,13 @@ try {
   await send("Page.navigate", { url: startupUrl });
   if (scenario !== "local-camera") {
     await text("connection", checksControl || checksJog || checksGimbal || scenario.startsWith("observation")
-      || scenario === "preview" || checksRecorder || checksTeachingScope ? (scenario === "board" ? "Available" : "Unavailable") : "Available");
+      || ["preview", "skill-availability"].includes(scenario) || checksRecorder || checksTeachingScope
+      ? (scenario === "board" ? "Available" : "Unavailable") : "Available");
   }
   assert.equal(await evaluate("location.hash"), "");
   if (scenario === "choice") await verifyChoice();
+  else if (checksVoiceMonitor) await verifyVoiceMonitor();
+  else if (scenario === "skill-availability") await verifySkillAvailability();
   else if (scenario === "walk-task") await verifyWalkTask();
   else if (checksManualWalk) await verifyManualWalk(parameters[0]);
   else if (checksManualTransition) await verifyManualTransition(parameters[0]);

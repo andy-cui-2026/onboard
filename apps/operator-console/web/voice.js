@@ -8,6 +8,10 @@ if (element("voice-open")) {
   const status = element("voice-status");
   const you = element("voice-you");
   const assistant = element("voice-assistant");
+  const monitor = element("voice-monitor");
+  const monitorStatus = element("voice-monitor-status");
+  const action = element("voice-action");
+  const execution = element("voice-execution");
   const share = element("voice-camera-sharing");
   const cameraPanel = element("main-camera");
   const imageLimit = Number(share.dataset.imageLimit);
@@ -22,7 +26,10 @@ if (element("voice-open")) {
   let capturePort;
   let capturing = false;
   let player;
+  const playbackSources = new Set();
   let playbackEnd = 0;
+  let captionTurn;
+  let previousTurn;
   let timer;
   let exchange = Promise.resolve();
   let queued = 0;
@@ -122,10 +129,10 @@ if (element("voice-open")) {
     if (status.textContent !== message) status.textContent = message;
     status.hidden = false;
   };
-  const rpc = async (operation, fields = {}, unload = false) => {
+  const rpc = async (operation, fields = {}, unload = false, session) => {
     const result = await call("/api/realtime", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(session ? { "X-Motion-Session": session } : {}) },
       body: JSON.stringify({ operation, ...fields }),
       keepalive: unload,
       signal: AbortSignal.timeout(4000),
@@ -133,8 +140,8 @@ if (element("voice-open")) {
     if (result.status !== 200) throw Error(result.value.detail);
     return result.value;
   };
-  const send = (operation, fields, allowed = () => true) => {
-    const next = exchange.then(() => allowed() ? rpc(operation, fields) : undefined);
+  const send = (operation, fields, allowed = () => true, session) => {
+    const next = exchange.then(() => allowed() ? rpc(operation, fields, false, session) : undefined);
     exchange = next.catch(() => {});
     return next;
   };
@@ -144,17 +151,42 @@ if (element("voice-open")) {
     capturePort?.postMessage(active);
     syncSharing();
   };
+  function stopPlayback() {
+    for (const source of playbackSources) {
+      source.disconnect();
+      source.stop();
+    }
+    playbackSources.clear();
+    playbackEnd = 0;
+  }
+
+  function stopMonitor() {
+    const context = player;
+    const waiting = context && playbackEnd > context.currentTime;
+    player = undefined;
+    stopPlayback();
+    monitor.setAttribute("aria-pressed", "false");
+    if (context) void context.close().catch(() => {});
+    if (waiting && timer !== undefined && turn) schedulePoll(turn, generation, 0);
+  }
+
+  function monitorUnavailable() {
+    stopMonitor();
+    monitorStatus.textContent = "This browser could not play the audio.";
+    monitorStatus.hidden = false;
+  }
+
   const stopLocal = () => {
     clearTimeout(timer);
+    timer = undefined;
     setCapture(false);
     capturePort = undefined;
     microphone?.getTracks().forEach(track => track.stop());
     microphone = undefined;
     if (capture) void capture.close().catch(() => {});
     capture = undefined;
-    if (player) void player.close().catch(() => {});
-    player = undefined;
-    playbackEnd = 0;
+    stopPlayback();
+    previousTurn = undefined;
   };
   const off = (message) => {
     const old = turn;
@@ -168,7 +200,7 @@ if (element("voice-open")) {
   };
 
   const play = (encoded) => {
-    if (!encoded || !player) return;
+    if (!encoded || player?.state !== "running") return;
     const pcm = Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0));
     const view = new DataView(pcm.buffer);
     const audio = player.createBuffer(1, pcm.length / 2, 24000);
@@ -179,31 +211,84 @@ if (element("voice-open")) {
     source.connect(player.destination);
     if (playbackEnd <= player.currentTime) playbackEnd = player.currentTime + playbackLead;
     source.start(playbackEnd);
+    playbackSources.add(source);
+    source.addEventListener("ended", () => playbackSources.delete(source), { once: true });
     playbackEnd += audio.duration;
   };
-  const showText = (value) => {
+  const showDetail = (field, text) => {
+    if (field.textContent !== text) field.textContent = text;
+    field.parentElement.hidden = !text;
+  };
+  showVoiceExecution = (ticket, task, summary) => {
+    if (ticket === captionTurn) showDetail(execution, [task, summary].filter(Boolean).join(" · "));
+  };
+  const showText = (round, value) => {
     if (value.state !== "finishing" && value.state !== "complete") return;
+    if (captionTurn !== round.ticket) {
+      captionTurn = round.ticket;
+      showDetail(action, "");
+      showDetail(execution, "");
+    }
     const input = value.input_transcript ?? "";
     const reply = value.assistant_text ?? "";
     if (you.textContent !== input) you.textContent = input;
     if (assistant.textContent !== reply) assistant.textContent = reply;
+    if (value.motion) {
+      showDetail(action, value.motion.kind === "start" ? value.motion.skill_id : JSON.stringify(value.motion));
+    }
   };
   const previousCaptions = () => you.textContent || assistant.textContent;
 
+  function contextRequest(context) {
+    const body = voiceBody && performance.now() - voiceBody.observedAt <= BROWSER_READ_TIMEOUT_MS
+      ? voiceBody.value : undefined;
+    return { start_available: context?.startAvailable === true, run: context?.run, body, previous: previousTurn };
+  }
+
+  function contextKey(context) {
+    return JSON.stringify([context?.startAvailable, context?.lease?.token, context?.scope?.grant,
+      context?.scope?.generation, context?.run]);
+  }
+
+  function refreshContext(round, current) {
+    if (round.contextFrozen) return;
+    const context = voiceMotionContext?.();
+    const key = contextKey(context);
+    if (key === round.contextKey) return;
+    const revision = round.contextRevision + 1;
+    const update = { turn: round.ticket, revision, ...contextRequest(context) };
+    round.contextKey = key;
+    round.contextRevision = revision;
+    round.contexts.set(revision, context);
+    if (round.contexts.size > 16) round.contexts.delete(round.contexts.keys().next().value);
+    void send("update", update, current, context?.lease?.token).catch(() => {
+      if (current() && round.contextRevision === revision) round.contextKey = undefined;
+    });
+  }
+
   async function nextTurn(marker) {
     if (!enabled || marker !== generation) return;
-    const remaining = player ? (playbackEnd - player.currentTime) * 1000 : 0;
-    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
-    if (!enabled || marker !== generation) return;
+    stopPlayback();
     display(previousCaptions() ? "Opening the next turn. Showing the previous captions." : "Connecting voice…");
-    const opened = await send("open", {}, () => enabled && marker === generation);
+    const context = voiceMotionContext?.();
+    const opened = await send("open", contextRequest(context),
+      () => enabled && marker === generation, context?.lease?.token);
     if (!opened) return;
     if (marker !== generation) {
       void send("cancel", { turn: opened.turn }).catch(() => {});
       return;
     }
-    turn = { ticket: opened.turn, state: "connecting", imageSequence: 0 };
+    turn = { ticket: opened.turn, state: "connecting", imageSequence: 0,
+      contextKey: contextKey(context), contextRevision: 0, contexts: new Map([[0, context]]) };
     void poll(turn, marker);
+  }
+
+  function schedulePoll(round, marker, delay) {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      void poll(round, marker);
+    }, delay);
   }
 
   async function poll(round, marker) {
@@ -224,32 +309,42 @@ if (element("voice-open")) {
         }
         return;
       }
-      play(value.audio);
-      showText(value);
+      try {
+        play(value.audio);
+      } catch {
+        monitorUnavailable();
+      }
+      showText(round, value);
       round.state = value.state;
+      round.contextFrozen = value.context_frozen === true;
       setCapture(enabled && value.state === "listening");
-      const playbackRemaining = player ? (playbackEnd - player.currentTime) * 1000 : 0;
+      if (value.state === "listening") refreshContext(round, current);
+      const listeningToReply = player?.state === "running";
+      const playbackRemaining = listeningToReply ? (playbackEnd - player.currentTime) * 1000 : 0;
       if (value.state === "listening" && previous !== "listening") {
         display(previousCaptions() ? "Listening for the next turn. Showing the previous captions."
           : "Listening. Clear skill commands run on this target.");
       } else if (value.state === "finishing") {
         display(value.assistant_text ? "Assistant is replying." : "Waiting for a reply…");
       } else if (value.state === "complete") {
-        if (value.skill_id && round.run === undefined) {
-          round.run = runVoiceSkill?.(round.ticket, () => current() && enabled && !document.hidden,
+        if (value.motion && round.run === undefined) {
+          const context = round.contexts.get(value.context_revision);
+          round.run = runVoiceMotion?.(round.ticket, value.motion, context, () => current() && enabled && !document.hidden,
             () => send("cancel", ticket)) ?? null;
+          if (round.run === null) showDetail(execution, "The voice command could not start.");
         }
-        const playing = player && (value.audio_pending || playbackRemaining > 0);
+        const playing = listeningToReply && (value.audio_pending || playbackRemaining > 0);
         display(round.run === null ? "Voice command could not start. Check Skills."
           : playing ? "Playing reply."
           : value.transcript_pending ? "Waiting for your transcription."
           : round.run ? "See Skills for the run result." : "Voice turn complete.");
-        if (!value.audio_pending && !value.transcript_pending) {
+        if ((!listeningToReply || !value.audio_pending) && !value.transcript_pending) {
           if (playbackRemaining > 0) {
-            timer = setTimeout(() => void poll(round, marker), playbackRemaining);
+            schedulePoll(round, marker, playbackRemaining);
           } else {
             await round.run;
             if (!current()) return;
+            previousTurn = { input: you.textContent, reply: assistant.textContent };
             turn = undefined;
             await send("cancel", ticket);
             await nextTurn(marker);
@@ -258,7 +353,7 @@ if (element("voice-open")) {
         }
       }
       const interval = value.state === "listening" ? 180 : 60;
-      timer = setTimeout(() => void poll(round, marker), Math.max(interval, playbackRemaining - playbackLookahead * 1000));
+      schedulePoll(round, marker, Math.max(interval, playbackRemaining - playbackLookahead * 1000));
     } catch {
       if (marker === generation) off("The voice service could not be reached.");
     }
@@ -276,9 +371,6 @@ if (element("voice-open")) {
     voice.setAttribute("aria-pressed", "true");
     display("Connecting microphone…");
     try {
-      player = new AudioContext();
-      await player.resume();
-      if (marker !== generation) return;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
       if (marker !== generation) {
         stream.getTracks().forEach(track => track.stop());
@@ -300,6 +392,7 @@ if (element("voice-open")) {
         }
         const round = turn;
         const current = () => marker === generation && capturing && turn === round;
+        refreshContext(round, current);
         const pcm = btoa(String.fromCharCode(...new Uint8Array(data)));
         queued++;
         void send("audio", { turn: round.ticket, pcm }, current).then(value => {
@@ -322,10 +415,27 @@ if (element("voice-open")) {
     if (enabled) off("Voice off.");
     else void enable();
   });
+  monitor.addEventListener("click", async () => {
+    monitorStatus.hidden = true;
+    if (player) {
+      stopMonitor();
+      return;
+    }
+    let context;
+    try {
+      context = new AudioContext();
+      player = context;
+      monitor.setAttribute("aria-pressed", "true");
+      await context.resume();
+    } catch {
+      if (player === context) monitorUnavailable();
+    }
+  });
   addEventListener("pagehide", () => {
     ++generation;
     enabled = false;
     stopLocal();
+    stopMonitor();
     if (turn) void rpc("cancel", { turn: turn.ticket }, true).catch(() => {});
   });
 }

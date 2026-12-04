@@ -3,17 +3,25 @@
 
 """Regression tests for the desktop simulation export Profile."""
 
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from simulation.control_supply import CONTROL_EXECUTABLE, CONTROL_REPOSITORY, CONTROL_TARGET, RUNTIME_FILES
+from build.release_assets import read_description_projection
+from simulation.camera_identity import stage_camera_executable
+from simulation.camera_supply import CAMERA_BUILD_RECORD, CAMERA_EXECUTABLE, CAMERA_TARGET, camera_build_inputs
+from simulation.control_supply import (
+    BYTECODE_HEADER, CONTROL_EXECUTABLE, CONTROL_REPOSITORY, CONTROL_TARGET, PYTHON_MAGIC, RUNTIME_FILES,
+    stage_installed_control_runtime,
+)
 from simulation.export_release import (
-    BINARIES, stage_binaries, validate_desktop_browser, validate_onnx_runtime_payload,
+    BINARIES, stage_binaries, stage_scene_files, validate_desktop_browser, validate_onnx_runtime_payload,
 )
 from simulation.launch import stage_payload
+from simulation.python_runtime import verify_sourceless_tree
 
 
 class SupplierRuntimeTests(unittest.TestCase):
@@ -37,11 +45,12 @@ class SupplierRuntimeTests(unittest.TestCase):
             for name in RUNTIME_FILES:
                 file = supplier / name
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(name.encode())
+                file.write_bytes((BYTECODE_HEADER if name.endswith(".pyc") else b"") + name.encode())
                 runtime[name] = sha256(file.read_bytes()).hexdigest()
             build = {key: control[key] for key in ("repository", "source_commit", "source_tree")}
             build.update(target=CONTROL_TARGET, role=CONTROL_EXECUTABLE, version="0.1.0",
-                         artifact_sha256=control["sha256"], python={"version": "3.12.14"},
+                         artifact_sha256=control["sha256"],
+                         python={"version": "3.12.14", "bytecode_magic": PYTHON_MAGIC},
                          archives={"onboard-robot-control-sdk": {"source_commit": "c" * 40, "sha256": "d" * 64}},
                          runtime_files=runtime)
             receipt = json.dumps(build, indent=1).encode() + b"\n\n"
@@ -53,6 +62,66 @@ class SupplierRuntimeTests(unittest.TestCase):
             self.assertEqual((package / "bin/build.json").read_bytes(), receipt)
             for name in runtime:
                 self.assertEqual((package / name).read_bytes(), (supplier / name).read_bytes())
+            (supplier / "control-material.json").write_text(json.dumps(control))
+            launched = root / "launch"
+            executable = Path(executables["control"])
+            stage_installed_control_runtime(executable, launched)
+            for name in runtime:
+                self.assertEqual((launched / name).read_bytes(), (package / name).read_bytes())
+            self.assertFalse((package / f"bin/{CAMERA_EXECUTABLE}").exists())
+            self.assertFalse((package / f"bin/{CAMERA_BUILD_RECORD}").exists())
+
+            identity = control["source_commit"], control["source_tree"]
+            camera = supplier / "bin" / CAMERA_EXECUTABLE
+            camera.write_bytes(header + b"camera")
+            camera_record = {
+                "repository": "mimicverse/onboard", "source_commit": identity[0], "source_tree": identity[1],
+                "sha256": sha256(camera.read_bytes()).hexdigest(),
+            }
+            camera_build = {key: camera_record[key] for key in ("repository", "source_commit", "source_tree")}
+            camera_build |= camera_build_inputs() | {
+                "role": CAMERA_EXECUTABLE, "target": CAMERA_TARGET,
+                "artifact_sha256": camera_record["sha256"], "python": {"version": "3.12.14"},
+            }
+            camera_supply = supplier / "bin" / CAMERA_BUILD_RECORD
+            camera_profile = {
+                "executables": executables | {"camera_provider": str(camera)},
+                "camera_provider": {"config": "payload/camera.json", "uid": 2003},
+                "payload": {"sha256": {"camera.json": "e" * 64}},
+            }
+
+            def stage_camera(name):
+                encoded = json.dumps(camera_build, indent=1).encode() + b"\n"
+                camera_supply.write_bytes(encoded)
+                camera_record["source_build_record_sha256"] = sha256(encoded).hexdigest()
+                return stage_binaries(root / name, camera_profile | {"executables": camera_profile["executables"].copy()},
+                                      roles | {"camera_provider": camera_record}, identity=identity)
+
+            assembled = stage_camera("with-camera")
+            self.assertEqual(assembled["camera_provider"]["path"], f"bin/{CAMERA_EXECUTABLE}")
+            self.assertEqual((root / "with-camera/bin" / CAMERA_BUILD_RECORD).read_bytes(), camera_supply.read_bytes())
+            self.assertEqual((root / "with-camera/bin" / CAMERA_EXECUTABLE).read_bytes(), camera.read_bytes())
+            archive_root = root / "with-camera"
+            (archive_root / "release.json").write_text(json.dumps({
+                "onboard": dict(zip(("source_commit", "source_tree"), identity, strict=True)),
+                "executables": assembled,
+            }))
+            (supplier / "camera-material.json").write_text(json.dumps(camera_record))
+            for label, camera_binary in (
+                ("supplier", camera), ("archive", archive_root / "bin" / CAMERA_EXECUTABLE),
+            ):
+                original = camera_binary.read_bytes()
+                staged = root / f"launch-camera-{label}"
+                stage_camera_executable(camera_binary, staged)
+                camera_binary.write_bytes(original + b"modified")
+                with self.assertRaisesRegex(ValueError, "camera executable differs"):
+                    stage_camera_executable(camera_binary, root / f"reject-camera-{label}")
+                self.assertEqual(staged.read_bytes(), original)
+                camera_binary.write_bytes(original)
+            camera_build["archives"]["onboard-hardware-sdk"]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "does not match the selected Onboard build identity"):
+                stage_camera("wrong-camera-sdk")
+
             duplicate = receipt.replace(b'"archives": {', b'"archives": {},\n "archives": {', 1)
             (supplier / "bin/build.json").write_bytes(duplicate)
             duplicate_control = control | {"source_build_record_sha256": sha256(duplicate).hexdigest()}
@@ -61,9 +130,32 @@ class SupplierRuntimeTests(unittest.TestCase):
                                roles | {"control": duplicate_control})
 
             (supplier / "bin/build.json").write_bytes(receipt)
-            (supplier / "simulation/mujoco/world.py").write_bytes(b"changed supplier file")
+            (supplier / "simulation/mujoco/world.pyc").write_bytes(b"changed supplier file")
             with self.assertRaisesRegex(ValueError, "Simulation release digest differs"):
                 stage_binaries(root / "rejected", {"executables": executables.copy()}, roles)
+            with self.assertRaisesRegex(ValueError, "Simulation release digest differs"):
+                stage_installed_control_runtime(executable, root / "rejected-launch")
+
+
+class SourcelessPayloadTests(unittest.TestCase):
+    def test_checks_nested_dependencies_without_discarding_runtime_data(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "python/actuator_model"
+            package.mkdir(parents=True)
+            (package / "__init__.pyc").write_bytes(BYTECODE_HEADER)
+            (package / "parameters.json").write_text("{}")
+            verify_sourceless_tree(root)
+            for name in ("helper.py", "binding.h", "dependency.whl"):
+                with self.subTest(name=name):
+                    member = package / name
+                    member.touch()
+                    with self.assertRaisesRegex(ValueError, "contains source or an archive"):
+                        verify_sourceless_tree(root)
+                    member.unlink()
+            (package / "__init__.pyc").write_bytes(b"invalid bytecode")
+            with self.assertRaisesRegex(ValueError, "Invalid simulation bytecode header"):
+                verify_sourceless_tree(root)
 
 
 class OnnxRuntimeNoticeTests(unittest.TestCase):
@@ -103,6 +195,72 @@ class OnnxRuntimeNoticeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"locked ONNX Runtime notice: {member}"):
                         validate_onnx_runtime_payload(package, profile)
                     (package / "payload" / member).write_bytes(files[member])
+
+
+class SceneProjectionTests(unittest.TestCase):
+    def test_stages_approved_geometry_without_a_checkout_or_local_copies(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            geometry = root / "runtime-geometry"
+            source = root / "input"
+            files = {
+                "urdf/robot.urdf": b'<robot name="robot"><mesh filename="../meshes/visual/robot.stl"/></robot>',
+                "mjcf/robot.xml": b'<mujoco model="robot"><asset><mesh file="../meshes/visual/robot.stl"/></asset></mujoco>',
+                "meshes/visual/robot.stl": b"mesh",
+            }
+            pins = {}
+            for name, data in files.items():
+                path = geometry / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                pins[name] = sha256(data).hexdigest()
+            origin = {"commit": "a" * 40, "tree": "b" * 40, "repository": "mimicverse/description"}
+            projection = json.dumps({
+                "schema": "onboard.description-runtime/v1", "purpose": "runtime_geometry", "source": origin,
+                "files": [{"path": name, "bytes": len(data), "sha256": pins[name]} for name, data in files.items()],
+            }).encode()
+            projection_pin = sha256(projection).hexdigest()
+            (geometry / "manifest.json").write_bytes(projection)
+            actuator = source / "scene/actuator/parameters.json"
+            actuator.parent.mkdir(parents=True)
+            actuator.write_bytes(b"{}")
+            assets = {
+                key: {"path": name, "sha256": pins[name]}
+                for key, name in (("urdf", "urdf/robot.urdf"), ("mjcf", "mjcf/robot.xml"))
+            }
+            assets["actuator_parameters"] = {"path": "actuator/parameters.json", "sha256": sha256(b"{}").hexdigest()}
+            mesh = {"path": "meshes/visual/robot.stl", "sha256": pins["meshes/visual/robot.stl"]}
+            assets["visual_meshes"] = [mesh]
+            scene = source / "scene/scene.json"
+            profile = {
+                "scene": "payload/scene/scene.json",
+                "payload": {"directory": str(source), "sha256": {"description/manifest.json": projection_pin}},
+            }
+            package = root / "package"
+
+            def stage(output):
+                scene.write_text(json.dumps({"schema_version": 1, "assets": assets, "source": {
+                    "description": origin | {"manifest_sha256": projection_pin},
+                }}))
+                profile["payload"]["sha256"]["scene/scene.json"] = sha256(scene.read_bytes()).hexdigest()
+                verified = read_description_projection(geometry, projection_pin)
+                stage_payload(profile, output, stage_scene=partial(stage_scene_files, projection=(geometry, *verified)),
+                              description_manifest=verified[0])
+
+            stage(package)
+            self.assertEqual((package / "payload/description/manifest.json").read_bytes(), projection)
+            for name, data in files.items():
+                self.assertEqual((package / "payload/scene" / name).read_bytes(), data)
+
+            assets["visual_meshes"].append(mesh)
+            with self.assertRaisesRegex(ValueError, "Invalid or duplicate simulation scene mesh"):
+                stage(root / "duplicate")
+            assets["visual_meshes"] = [mesh | {"sha256": "0" * 64}]
+            with self.assertRaisesRegex(ValueError, "differs from the selected Description projection"):
+                stage(root / "wrong-scene")
+            (geometry / mesh["path"]).write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "Description projection file differs"):
+                stage(root / "changed-geometry")
 
 
 class DesktopBrowserTests(unittest.TestCase):

@@ -22,6 +22,91 @@ launch = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launch)
 
 
+class ProfilePathTests(unittest.TestCase):
+    def test_only_checksum_listed_bundled_profiles_use_the_installation_root(self):
+        profile = {
+            "executables": {"control": "bin/control", "console": "bin/console", "skill": "bin/skill"},
+            "payload": {"directory": "payload"},
+            "runtime_directory": "runtime",
+            "state_directory": "state",
+            "skill": {"library": {"manifest": "skills/library.pb", "entries": [{
+                "artifact": "skills/walk.wasm", "verification": "payload/report.json",
+            }]}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "installation"
+            bundled = root / "payload/start-profiles/quadrupedal-home/profile.json"
+            unsigned = root / "payload/start-profiles/custom/profile.json"
+            external = Path(directory) / "deployment/profile.json"
+            alias = Path(directory) / "current"
+            data = json.dumps(profile).encode()
+            for path in (root / "profile.json", bundled, unsigned, external):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            alias.symlink_to(root, target_is_directory=True)
+            (root / "SHA256SUMS").write_text(
+                f"{hashlib.sha256(data).hexdigest()}  {bundled.relative_to(root).as_posix()}\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(launch, "CHECKOUT", root),
+                patch.object(launch, "PACKAGED", True),
+            ):
+                for path, base in ((root / "profile.json", root), (bundled, root),
+                                   (alias / bundled.relative_to(root), root),
+                                   (unsigned, unsigned.parent), (external, external.parent)):
+                    with self.subTest(path=path):
+                        resolved = launch.load_profile(path)
+                        for name, member in profile["executables"].items():
+                            self.assertEqual(resolved["executables"][name], str(base / member))
+                        self.assertEqual(resolved["payload"]["directory"], str(base / "payload"))
+                        self.assertEqual(resolved["runtime_directory"], str(base / "runtime"))
+                        self.assertEqual(resolved["state_directory"], str(base / "state"))
+                        self.assertEqual(resolved["skill"]["library"]["manifest"], str(base / "skills/library.pb"))
+                        self.assertEqual(resolved["skill"]["library"]["entries"][0]["artifact"],
+                                         str(base / "skills/walk.wasm"))
+                bundled.write_bytes(data + b"\n")
+                with self.assertRaisesRegex(ValueError, "Bundled Simulation Profile SHA-256 differs"):
+                    launch.load_profile(bundled)
+            with patch.object(launch, "CHECKOUT", root):
+                resolved = launch.load_profile(bundled)
+                self.assertEqual(resolved["executables"]["control"], str(bundled.parent / "bin/control"))
+
+    def test_bundled_profile_cannot_redirect_to_another_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "installation"
+            bundled = root / "payload/start-profiles/quadrupedal-home/profile.json"
+            other = root / "payload/start-profiles/standing-measured/profile.json"
+            external = Path(directory) / "external.json"
+            alias = Path(directory) / "current"
+            for path in (bundled, other, external):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"{}")
+            alias.symlink_to(root, target_is_directory=True)
+            digest = hashlib.sha256(b"{}").hexdigest()
+            (root / "SHA256SUMS").write_text(
+                "".join(f"{digest}  {path.relative_to(root).as_posix()}\n" for path in (bundled, other)),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(launch, "CHECKOUT", root),
+                patch.object(launch, "PACKAGED", True),
+            ):
+                for target in (other, external):
+                    with self.subTest(target=target):
+                        bundled.unlink()
+                        bundled.symlink_to(target)
+                        with self.assertRaisesRegex(ValueError, "cannot use a symbolic link"):
+                            launch.load_profile(bundled)
+                        with self.assertRaisesRegex(ValueError, "cannot use a symbolic link"):
+                            launch.load_profile(alias / bundled.relative_to(root))
+                bundled.unlink()
+                bundled.parent.rmdir()
+                bundled.parent.symlink_to(other.parent, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, "cannot use a symbolic link"):
+                    launch.load_profile(bundled)
+
+
 class ServiceIdentityTests(unittest.TestCase):
     def test_existing_browser_does_not_require_a_browser_uid(self):
         settings = {"control_uid": 22001, "console_uid": 22003, "service_gid": 22000}
@@ -79,6 +164,29 @@ class ConsoleMediaTests(unittest.TestCase):
 
 
 class MotionActionTests(unittest.TestCase):
+    def test_assistant_description_comes_from_the_matching_qualified_contract(self):
+        action = {"contract_id": "walk", "method_version": "1"}
+        description = {
+            "role": "chassis",
+            "applicable_scenario": "Move the body forward",
+            "predispatch_information": "Requires the configured walk entry pose",
+            "exit_condition": "Withdraw the original run and confirm release",
+        }
+        contract = {"id": "walk", "version": "1", **description}
+        report = {"library_sha256": "installed", "task_methods": [
+            {"contract_id": "walk", "version": "1", "steps": [
+                {"entry_id": "walk", "contract": contract},
+            ]},
+        ]}
+        skill = {"library": {"sha256": "installed"}}
+        launch.apply_assistant_descriptions([action], skill, report)
+        self.assertEqual(action["assistant"], description)
+        with self.assertRaisesRegex(ValueError, "differs from the installed Skill Library"):
+            launch.apply_assistant_descriptions([action], skill, report | {"library_sha256": "other"})
+        contract["version"] = "2"
+        with self.assertRaisesRegex(ValueError, "Missing verified Assistant description"):
+            launch.apply_assistant_descriptions([action], skill, report)
+
     def test_uses_the_installed_method_to_choose_manual_actions(self):
         ids = ("walk", "transition")
         velocity = {"forward_mm_per_s": 100, "lateral_mm_per_s": 0, "yaw_mrad_per_s": 0}
@@ -209,12 +317,13 @@ class SimulationStartupTests(unittest.TestCase):
                 result = nullcontext()
             with (
                 redirect_stdout(output),
+                patch.object(launch, "stage_installed_control_runtime"),
                 patch.object(launch, "stage_payload"),
                 patch.object(launch, "project", return_value=(control, skill, actions)),
                 patch.object(launch, "qualify_motion_evidence", side_effect=qualify),
                 patch.object(launch, "qualify_managed_configuration", side_effect=cold_check) as check_skill,
                 patch.object(launch, "snapshot_environment", return_value={}),
-                patch.object(launch, "skill_ready"),
+                patch.object(launch, "service_ready"),
                 patch.object(launch.signal, "signal"),
                 patch.object(launch.Runtime, "start", start),
                 patch.object(launch.Runtime, "wait"),

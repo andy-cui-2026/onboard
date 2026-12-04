@@ -23,7 +23,9 @@ from build.board_artifacts import sha256_file
 from build.cargo_manifest import checkout_identity
 from build.locked_json import json_object, reject_constant, unique_object
 from build.motion_profile import direct_motion_actions, direct_motion_commands
-from simulation.control_supply import CONTROL_REPOSITORY, read_control_build
+from simulation.camera_supply import CAMERA_BUILD_RECORD, CAMERA_EXECUTABLE, read_camera_build
+from simulation.control_supply import BYTECODE_HEADER, CONTROL_REPOSITORY, read_control_build
+from simulation.launch import camera_provider_settings
 
 XML_ROOTS = {'urdf/robot.urdf': ('robot', 'name'), 'mjcf/robot.xml': ('mujoco', 'model')}
 SCHEMA = 'onboard.description-runtime/v1'
@@ -50,7 +52,7 @@ BOARD_ROLES = {'robot-control': 'control', 'onboard-console': 'console', 'skill-
                'onboard-realtime-relay': 'realtime_relay',
                'onboard': 'installer', 'onboard-task': 'task', 'onboard-recorder': 'recorder',
                'gimbal-control': 'gimbal'}
-NATIVE_ROLES = {'control', 'console', 'skill', 'realtime_relay'}
+NATIVE_ROLES = {'control', 'console', 'skill', 'realtime_relay', 'camera_provider'}
 REQUIRED_ROLES = {'control', 'console', 'skill'}
 REQUIRED_BOARD_ROLES = REQUIRED_ROLES | {'installer', 'task', 'recorder'}
 EXCLUDED_EXAMPLES = {'uv.lock', 'evaluation.toml', 'input-lock.toml', 'flat_walk.toml'}
@@ -613,7 +615,15 @@ def verify_native_inputs(native, prefix, manifest, materials_bytes, expected, co
              and item.name.startswith(prefix + 'simulation/mujoco/')} == {prefix + name for name in files},
             'Simulation Control runtime inventory differs')
     for path, pin in files.items():
-        require(digest(member(native, prefix + path)) == pin, f'Simulation Control runtime file differs: {path}')
+        data = member(native, prefix + path)
+        require(digest(data) == pin, f'Simulation Control runtime file differs: {path}')
+        if path.endswith('.pyc'):
+            require(data.startswith(BYTECODE_HEADER), f'Simulation Control bytecode header differs: {path}')
+    if camera := native_artifacts.get('camera_provider'):
+        require(camera['path'] == f'bin/{CAMERA_EXECUTABLE}', 'Simulation camera executable path differs')
+        onboard = manifest['onboard']
+        read_camera_build(member(native, prefix + f'bin/{CAMERA_BUILD_RECORD}'), camera,
+                          (onboard['source_commit'], onboard['source_tree']))
 
 
 def verify_targets(board, native, manifest, profile, projection_bytes, geometry, identity, skill_handoff,
@@ -676,6 +686,8 @@ def verify_targets(board, native, manifest, profile, projection_bytes, geometry,
     native_profile_bytes = member(native, prefix + 'profile.json')
     require(digest(native_profile_bytes) == native_manifest['profile_sha256'], 'Native Profile SHA-256 differs')
     native_profile = json_object(native_profile_bytes)
+    require((camera_provider_settings(native_profile) is not None) == ('camera_provider' in native_artifacts),
+            'Native simulation camera differs from the Profile')
     require(all(native_profile['executables'].get(name) == record['path']
                 for name, record in native_artifacts.items()),
             'Native Profile executable paths differ from the release inventory')
@@ -714,20 +726,17 @@ def publish_stage(stage, output, identity):
     stage.rename(output)
 
 
-def seal(args):
-    identity = source_identity(*checkout_identity())
-    projection_path = confined_file(args.description, 'manifest.json')
-    projection_bytes = projection_path.read_bytes()
-    require(digest(projection_bytes) == args.description_sha256, 'Description projection manifest SHA-256 differs')
+def read_description_projection(directory, expected):
+    projection_bytes = read_approved(directory / 'manifest.json', expected, 'Description projection manifest')
     projection = json_object(projection_bytes)
     require(projection['schema'] == SCHEMA and projection['purpose'] == 'runtime_geometry',
             'Unsupported Description runtime projection')
     records = manifest_inventory(projection)
-    roots = {path: confined_file(args.description, path).read_bytes() for path in XML_ROOTS}
+    roots = {path: confined_file(directory, path).read_bytes() for path in XML_ROOTS}
     require(records.keys() == runtime_geometry(roots), 'Description projection inventory differs from its XML mesh closure')
     geometry = {}
     for path, row in records.items():
-        source = confined_file(args.description, path)
+        source = confined_file(directory, path)
         require(source.stat().st_size == row['bytes'] and sha256_file(source) == row['sha256'],
                 f'Description projection file differs: {path}')
         geometry[path] = row['sha256']
@@ -735,6 +744,12 @@ def seal(args):
         root = ET.fromstring(roots[path])
         require(root.tag == tag and root.get(identity_attr) == 'robot',
                 f'Description root identity is not neutral: {path}')
+    return projection_bytes, geometry
+
+
+def seal(args):
+    identity = source_identity(*checkout_identity())
+    projection_bytes, geometry = read_description_projection(args.description, args.description_sha256)
     board_manifest = confined_file(args.board, 'release.json')
     board_archive = confined_file(args.board, 'board-runtime.tar')
     board_manifest_bytes = board_manifest.read_bytes()

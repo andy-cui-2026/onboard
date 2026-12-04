@@ -3,11 +3,14 @@
 
 mod manual;
 
-use std::{collections::BTreeSet, fs, path::Path, str, time::Instant};
+use std::{collections::BTreeSet, fs, num::NonZeroU32, path::Path, str, time::Instant};
 
 use crate::motion_session::Owner;
 use anyhow::{Context, Result, anyhow, ensure};
-use onboard_realtime_wire::{Browser, Command as RealtimeCommand};
+use onboard_realtime_wire::{
+    ActiveRun, BodyObservation, Browser, CapabilityContext, Command as RealtimeCommand,
+    ConversationContext, SkillContext, SkillDescription, Ticket,
+};
 use onboard_task_api::{
     client::{Client, SubmissionWithdrawal},
     identity::{AdmissionWindow, OperationKind, RequestId},
@@ -33,6 +36,8 @@ struct Action {
     contract_id: String,
     method_version: String,
     command: Command,
+    #[serde(default)]
+    assistant: Option<SkillContext>,
 }
 
 #[derive(Deserialize)]
@@ -109,19 +114,30 @@ impl MotionActions {
         relay: &Turns,
         request: &Request<'_>,
         deadline: Instant,
+        owner: Option<&Owner>,
     ) -> HttpResponse {
         if request.header("Content-Type") != Some("application/json") {
             return problem(400, "A valid Realtime voice request is required.");
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Open {
+        struct ContextRequest {
             operation: String,
+            turn: Option<Ticket>,
+            revision: Option<NonZeroU32>,
+            start_available: bool,
+            run: Option<ActiveRun>,
+            body: Option<BodyObservation>,
+            previous: Option<ConversationContext>,
         }
-        let command = if serde_json::from_slice::<Open>(&request.body)
-            .is_ok_and(|value| value.operation == "open")
-        {
-            RealtimeCommand::Open {
+        let command = if let Ok(open) = serde_json::from_slice::<ContextRequest>(&request.body) {
+            let start_available = open.start_available && open.run.is_none();
+            let run = open.run.filter(|run| {
+                owner
+                    .and_then(|owner| owner.authorize(request.header("X-Motion-Session"), false))
+                    .is_some_and(|(_, skill)| skill == run.skill_id)
+            });
+            let context = Box::new(CapabilityContext {
                 skills: self
                     .actions
                     .iter()
@@ -134,9 +150,34 @@ impl MotionActions {
                         } else {
                             String::new()
                         };
-                        (action.contract_id.clone(), spoken_name)
+                        let kind = match action.command {
+                            Command::Walk { .. } | Command::ManualWalk { .. } => "walk",
+                            Command::Transition | Command::ManualTransition => "transition",
+                        };
+                        (
+                            action.contract_id.clone(),
+                            SkillDescription {
+                                name: spoken_name,
+                                kind: kind.into(),
+                                method_version: action.method_version.clone(),
+                                contract: action.assistant.clone(),
+                            },
+                        )
                     })
                     .collect(),
+                start_available,
+                run,
+                body: open.body,
+                previous: open.previous,
+            });
+            match (open.operation.as_str(), open.turn, open.revision) {
+                ("open", None, None) => RealtimeCommand::Open { context },
+                ("update", Some(turn), Some(revision)) => RealtimeCommand::Update {
+                    turn,
+                    revision,
+                    context,
+                },
+                _ => return problem(400, "A valid Realtime voice context is required."),
             }
         } else if let Ok(request) = serde_json::from_slice::<Browser>(&request.body) {
             RealtimeCommand::Browser { request }

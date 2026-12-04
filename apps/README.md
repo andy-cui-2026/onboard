@@ -20,16 +20,8 @@ and the installed application checks.
 
 ## Reference task client
 
-On Linux, install Python 3.11 or later, a C linker and the Rust toolchain
-specified in [rust-toolchain.toml](../rust-toolchain.toml), including Clippy.
-From the repository root, build the Console and Task CLI into a fresh directory:
-
-```sh
-output_dir="$(mktemp -d)"
-CARGO_ARCHIVES_FETCH=1 apps/tests/task-client.sh --build-only "$output_dir/bin"
-```
-
-The first build can fetch locked third-party crates from crates.io. Use the
+For local verification, `tests/task-client.sh --build-only <output-directory>`
+builds the Task CLI and Console for the build host. Use the
 [ARM64 board build](docs/software-acceptance.md#arm64-board-build) for Board Runtime inputs.
 
 The Task CLI, Console and Recorder each own a Cargo manifest and lock in their
@@ -88,16 +80,10 @@ host. The check verifies both archives against the workspace lock and remaps bui
 ## Open a local simulation
 
 Use the Linux x86-64 computer that will run MuJoCo and display the Console.
-The current launcher prints a local URL that you can open in your existing
-browser. The Profile's `browser` command is optional and can open that URL
-automatically.
-
-For a desktop release, follow the [Linux desktop installation instructions](../docs/simulation.md#安装-linux-桌面发行包)
-to verify and unpack the archive, install from its wheelhouse and create the
-traversable `runtime` directory with mode `0711`. Single-joint control and
-Realtime require `services` and a host supervisor running with effective UID 0.
-A Profile without those features or separate service identities can launch
-directly.
+桌面运行包使用随包 Python 依赖和系统 CPython 3.12。首次下载、验证和启动请走
+[Linux 桌面发行包说明](../docs/simulation.md#安装-linux-桌面发行包)。
+开发者也可按[源码构建说明](../docs/simulation.md#从固定源码构建并运行)
+生成并启动同版程序。
 
 The launcher prints the local Console URL. Open it in your browser or let a
 configured desktop Profile open it. **Change target** selects one target at a

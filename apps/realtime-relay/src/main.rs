@@ -16,8 +16,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use onboard_realtime_wire::{
-    Browser, Command, FRAME_LIMIT, IMAGE_FRAME_LIMIT, Image, Resolution, Resolve, SKILL_NAME_LIMIT,
-    SelectedSkill, VERSION,
+    Browser, CapabilityContext, Command, FRAME_LIMIT, IMAGE_FRAME_LIMIT, Image, Resolution,
+    Resolve, SKILL_NAME_LIMIT, SelectedMotion, VERSION,
 };
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
@@ -76,7 +76,7 @@ enum Phase {
     Connecting,
     Listening,
     Finishing,
-    Complete(Option<SelectedSkill>),
+    Complete(Option<SelectedMotion>),
     Closed,
     Unavailable,
 }
@@ -87,26 +87,30 @@ struct Progress {
     input_transcript: Option<String>,
     assistant_text: Option<String>,
     transcript_pending: bool,
+    context_frozen: bool,
 }
 
 const PLAYBACK_CHUNK_BYTES: usize = 8 * 1024;
 const PLAYBACK_BUFFER_BYTES: usize = 512 * 1024;
 
 impl Progress {
+    fn accepts_context_update(&self) -> bool {
+        matches!(self.phase, Phase::Listening) && !self.context_frozen
+    }
+
     fn status(&self) -> Value {
-        let (state, skill) = match &self.phase {
+        let (state, selection) = match &self.phase {
             Phase::Connecting => ("connecting", None),
             Phase::Listening => ("listening", None),
             Phase::Finishing => ("finishing", None),
-            Phase::Complete(selection) => {
-                ("complete", selection.as_ref().map(|skill| &skill.skill_id))
-            }
+            Phase::Complete(selection) => ("complete", selection.as_ref()),
             Phase::Closed => ("closed", None),
             Phase::Unavailable => ("unavailable", None),
         };
-        json!({"state": state, "skill_id": skill,
+        json!({"state": state, "motion": selection.map(|selection| &selection.motion),
+               "context_revision": selection.map(|selection| selection.context_revision),
                "input_transcript": self.input_transcript, "assistant_text": self.assistant_text,
-               "transcript_pending": self.transcript_pending})
+               "transcript_pending": self.transcript_pending, "context_frozen": self.context_frozen})
     }
 
     fn append_playback(&mut self, pcm: Vec<u8>) -> Result<()> {
@@ -144,6 +148,7 @@ struct Turn {
     progress: Arc<Mutex<Progress>>,
     input: mpsc::Sender<String>,
     image: watch::Sender<qwen::ImageUpdate>,
+    context: watch::Sender<Option<Arc<qwen::ContextUpdate>>>,
     cancel: watch::Sender<bool>,
 }
 
@@ -155,6 +160,20 @@ struct Relay {
 }
 
 impl Relay {
+    fn validate_context(context: &CapabilityContext) -> Result<()> {
+        ensure!(
+            context.skills.len() <= 32
+                && context
+                    .skills
+                    .iter()
+                    .all(|(skill, descriptor)| !skill.is_empty()
+                        && skill.len() <= 128
+                        && descriptor.name.len() <= SKILL_NAME_LIMIT),
+            "Invalid configured Realtime skills"
+        );
+        Ok(())
+    }
+
     fn active_turns(&self) -> MutexGuard<'_, HashMap<String, Turn>> {
         let mut turns = self.turns.lock().expect("Realtime turns");
         turns.retain(|_, turn| turn.until > Instant::now());
@@ -197,7 +216,7 @@ impl Relay {
                 });
                 Ok(json!({"retired": retired}))
             }
-            Request::Command(Command::Open { skills }) => {
+            Request::Command(Command::Open { context }) => {
                 let mut turns = self.active_turns();
                 turns.retain(|_, turn| {
                     let progress = turn.progress.lock().expect("Realtime turn progress");
@@ -207,14 +226,7 @@ impl Relay {
                     turns.len() < self.capacity,
                     "Realtime turn capacity reached"
                 );
-                ensure!(
-                    !skills.is_empty()
-                        && skills.len() <= 32
-                        && skills.iter().all(|(skill, name)| !skill.is_empty()
-                            && skill.len() <= 128
-                            && name.len() <= SKILL_NAME_LIMIT),
-                    "Invalid configured Realtime skills"
-                );
+                Self::validate_context(&context)?;
                 let mut bytes = [0_u8; 16];
                 getrandom::fill(&mut bytes).map_err(|error| anyhow!(error.to_string()))?;
                 let ticket: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -229,17 +241,22 @@ impl Relay {
                     input_transcript: None,
                     assistant_text: None,
                     transcript_pending: false,
+                    context_frozen: false,
                 }));
                 let (input, receiver) = mpsc::channel(8);
                 let (image, images) = watch::channel(qwen::ImageUpdate::default());
+                let (capabilities, changes) = watch::channel(None);
                 let (cancel, cancelled) = watch::channel(false);
                 tokio::spawn(qwen::run(
                     self.supplier.clone(),
                     until,
-                    skills,
+                    *context,
                     progress.clone(),
                     receiver,
-                    images,
+                    qwen::Updates {
+                        images,
+                        context: changes,
+                    },
                     cancelled,
                 ));
                 turns.insert(
@@ -249,10 +266,40 @@ impl Relay {
                         progress,
                         input,
                         image,
+                        context: capabilities,
                         cancel,
                     },
                 );
                 Ok(json!({"turn": ticket, "state": "connecting"}))
+            }
+            Request::Command(Command::Update {
+                turn,
+                revision,
+                context,
+            }) => {
+                Self::validate_context(&context)?;
+                if let Some(turn) = self.active_turns().get(turn.as_str())
+                    && turn
+                        .progress
+                        .lock()
+                        .expect("Realtime turn progress")
+                        .accepts_context_update()
+                {
+                    turn.context.send_if_modified(|latest| {
+                        if latest
+                            .as_ref()
+                            .is_some_and(|value| value.revision >= revision.get())
+                        {
+                            return false;
+                        }
+                        *latest = Some(Arc::new(qwen::ContextUpdate {
+                            revision: revision.get(),
+                            context: *context,
+                        }));
+                        true
+                    });
+                }
+                Ok(json!({}))
             }
             Request::Command(Command::Browser { request }) => {
                 let ticket = match &request {
@@ -438,6 +485,7 @@ mod tests {
             input_transcript: Some("\n".repeat(2048)),
             assistant_text: Some("\"".repeat(2048)),
             transcript_pending: false,
+            context_frozen: true,
         };
         let expected: Vec<_> = (0..150).flat_map(|index| [index; 960]).collect();
         for delta in expected.chunks_exact(960) {

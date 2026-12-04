@@ -313,16 +313,18 @@ class ReleaseAssetsTest(unittest.TestCase):
             release.verify_board_build_records(manifest, approved, sha)
 
     def test_native_materials_bind_the_supplier_receipt_and_runtime_files(self):
-        from simulation.control_supply import CONTROL_EXECUTABLE, CONTROL_TARGET, RUNTIME_FILES
+        from simulation.control_supply import BYTECODE_HEADER, CONTROL_EXECUTABLE, CONTROL_TARGET, PYTHON_MAGIC, RUNTIME_FILES
 
         sdk = {'repository': release.CONTROL_REPOSITORY, 'source_commit': '1' * 40, 'sha256': '2' * 64}
         control = {'repository': release.CONTROL_REPOSITORY, 'source_commit': '3' * 40,
                    'source_tree': '4' * 40, 'sha256': '5' * 64}
-        runtime = {path: path.encode() for path in RUNTIME_FILES}
+        runtime = {path: (BYTECODE_HEADER if path.endswith('.pyc') else b'') + path.encode()
+                   for path in RUNTIME_FILES}
         build = release.encoded({'repository': control['repository'], 'source_commit': control['source_commit'],
                                  'source_tree': control['source_tree'], 'artifact_sha256': control['sha256'],
                                  'role': CONTROL_EXECUTABLE, 'target': CONTROL_TARGET, 'version': 'fixture',
-                                 'archives': {'onboard-robot-control-sdk': sdk}, 'python': {'version': '3.12.0'},
+                                 'archives': {'onboard-robot-control-sdk': sdk},
+                                 'python': {'version': '3.12.0', 'bytecode_magic': PYTHON_MAGIC},
                                  'runtime_files': {path: release.digest(data) for path, data in runtime.items()}})
         control['source_build_record_sha256'] = release.digest(build)
         materials = release.encoded({'schema_version': 1, 'profile_sha256': '6' * 64,

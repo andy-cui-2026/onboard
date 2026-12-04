@@ -8,13 +8,29 @@ const FEEDBACK_REFRESH_MS = 250;
 const STARTUP_READ_RETRY_MS = 1000;
 const ACTIVE_TASK_REFRESH_MS = 1000;
 
+const measurementFormat = new Intl.NumberFormat("en-US", {
+  useGrouping: false, minimumFractionDigits: 3, maximumFractionDigits: 3, signDisplay: "negative",
+});
+const formatMeasurement = (value, unit = "") =>
+  Number.isFinite(value) ? `${measurementFormat.format(value)}${unit}` : "—";
+
 const element = (id) => document.getElementById(id);
 const mode = element("lookup-mode");
 const taskInput = element("task-id");
 const originalInput = element("original-id");
+const connection = element("connection");
+const skillServiceAvailable = () => connection.dataset.state === "available";
 let runtimeIdentity;
+let checkingRuntime = false;
+let runtimeFailure = 0;
+let runtimeRetry;
 let walkReady = Promise.resolve();
+let updateWalkActions;
 let runVoiceSkill;
+let voiceMotionContext;
+let runVoiceMotion;
+let showVoiceExecution;
+let voiceBody;
 let handbackSelection;
 let currentLookup;
 const pendingHandbacks = new Map();
@@ -143,13 +159,21 @@ async function call(path, options = {}) {
 }
 
 function setConnection(state, text) {
-  const connection = element("connection");
   if (consoleChanged) {
     state = "unavailable";
     text = "Reload required";
   }
   connection.dataset.state = state;
   connection.textContent = text;
+  updateWalkActions?.();
+  scheduleRuntimeRetry();
+}
+
+function scheduleRuntimeRetry() {
+  clearTimeout(runtimeRetry);
+  if (updateWalkActions && connection.dataset.state === "unavailable" && !consoleChanged && !document.hidden) {
+    runtimeRetry = setTimeout(checkRuntime, STARTUP_READ_RETRY_MS);
+  }
 }
 
 function markStale() {
@@ -163,32 +187,40 @@ function markStale() {
   }
 }
 
+function reportRuntimeUnavailable(text = "Unavailable") {
+  runtimeFailure += 1;
+  if (connection.dataset.state !== "unavailable") markStale();
+  setConnection("unavailable", text);
+}
+
 async function checkRuntime() {
-  try {
-    const { status, value } = await call("/api/preflight");
-    if (status !== 200) {
-      const states = { 422: "Preflight rejected" };
-      setConnection("unavailable", states[status] ?? "Unavailable");
-      markStale();
-      return;
-    }
-    const identity = JSON.stringify([value.principal, value.clock_epoch, value.generation]);
-    if (runtimeIdentity !== undefined && runtimeIdentity !== identity) markStale();
-    runtimeIdentity = identity;
-    setConnection("available", "Available");
-  } catch {
-    setConnection("unavailable", "Unavailable");
-    markStale();
+  if (checkingRuntime || consoleChanged || document.hidden) return;
+  checkingRuntime = true;
+  const failure = runtimeFailure;
+  const { status, value } = await call("/api/preflight", { signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS) })
+    .catch(() => ({}));
+  checkingRuntime = false;
+  if (failure !== runtimeFailure) {
+    scheduleRuntimeRetry();
+    return;
   }
+  if (status !== 200) {
+    reportRuntimeUnavailable(status === 422 ? "Preflight rejected" : "Unavailable");
+    return;
+  }
+  const identity = JSON.stringify([value.principal, value.clock_epoch, value.generation]);
+  if (runtimeIdentity !== undefined && runtimeIdentity !== identity) markStale();
+  runtimeIdentity = identity;
+  setConnection("available", "Available");
 }
 
 function formatScalar(value, type) {
   if (value == null) return null;
   if (typeof value === "object") {
     return [
-      `Forward ${value.forward_mm_per_s} mm/s`,
-      `Lateral ${value.lateral_mm_per_s} mm/s`,
-      `Yaw ${value.yaw_mrad_per_s} mrad/s`,
+      `Forward ${formatMeasurement(value.forward_mm_per_s, " mm/s")}`,
+      `Lateral ${formatMeasurement(value.lateral_mm_per_s, " mm/s")}`,
+      `Yaw ${formatMeasurement(value.yaw_mrad_per_s, " mrad/s")}`,
       type?.reference_frame,
     ].filter(Boolean).join(" · ");
   }
@@ -442,14 +474,15 @@ async function lookup() {
     if (currentLookup !== request) return;
     if (reply.status === 200) {
       showTask(reply.value, kind);
-      setConnection("available", "Available");
+      if (updateWalkActions) void checkRuntime();
+      else setConnection("available", "Available");
     } else {
-      if (reply.status === 503) setConnection("unavailable", "Unavailable");
+      if (reply.status === 503) reportRuntimeUnavailable();
       showError(reply.value);
     }
   } catch {
     if (currentLookup !== request) return;
-    setConnection("unavailable", "Unavailable");
+    reportRuntimeUnavailable();
     showError({ detail: "Could not reach the console service." });
   }
 }
@@ -482,12 +515,14 @@ if (element("walk-actions")) {
   let refresh;
   let taskRefreshRequest;
   let motionHandbackRequest;
+  let pendingCancelRefresh;
   let manualActions = new Set();
   let lease;
   let support;
   let deviceFeedback;
   let completing = false;
   let message = "";
+  let voiceFeedback;
   const handbackRequired = "Cancel the current skill and confirm device release in Run details before continuing.";
   const stageStatus = element("walk-stage");
   const skillName = (id) => [...action.options].find(option => option.value === id)?.text ?? id;
@@ -495,6 +530,11 @@ if (element("walk-actions")) {
   const executionEnded = (state) => ["Finished", "Failed", "Interrupted", "Cancelled", "TimedOut"].includes(state);
   const withdrawalRequested = (saved) => saved?.action === "cancel" || saved?.action === "withdraw";
   const stopPending = () => withdrawalRequested(original) && original.pending;
+  const manualCancellationPending = () => original?.manual && original.action === "cancel" && original.pending;
+  const isAcceptedCancellation = (cancel) => cancel?.accepted === true && cancel.state === "pending"
+    && decimalId(cancel.number) && cancel.number !== "0";
+  const acceptedCancellationPending = () => manualCancellationPending() && linkedRun(walkTask)
+    && isAcceptedCancellation(walkTask.cancel);
   const pendingStart = (saved) => saved?.manualStart?.pending ? saved.manualStart : undefined;
   const motionRequest = (path, body, type = "application/octet-stream") => call(`/api/motion/${path}`, {
     method: "POST", body, headers: { "Content-Type": type, "X-Motion-Session": lease?.token ?? "" },
@@ -572,10 +612,13 @@ if (element("walk-actions")) {
       input.max = maximum;
       input.value = target[field];
       input.disabled = !enabled || minimum === maximum;
-      output.value = input.valueAsNumber.toFixed(3);
+      output.value = formatMeasurement(input.valueAsNumber);
     }
-    const values = speedAxes.map(({ field }) => support.last_adoption.commanded_velocity[field].toFixed(3));
-    adoptedSpeed.textContent = `Adopted · Forward ${values[0]} m/s · Lateral ${values[1]} m/s · Turn ${values[2]} rad/s`;
+    const { forward_m_per_s, lateral_m_per_s, yaw_rad_per_s } = support.last_adoption.commanded_velocity;
+    adoptedSpeed.textContent = [
+      "Adopted", `Forward ${formatMeasurement(forward_m_per_s, " m/s")}`,
+      `Lateral ${formatMeasurement(lateral_m_per_s, " m/s")}`, `Turn ${formatMeasurement(yaw_rad_per_s, " rad/s")}`,
+    ].join(" · ");
     if (enabled && focusSpeedFor?.mode === scope.mode && focusSpeedFor.lease === scope.lease) {
       focusSpeedFor = undefined;
       if (document.hasFocus() && [start, document.body].includes(document.activeElement)) speed.focus();
@@ -592,15 +635,22 @@ if (element("walk-actions")) {
       const limited = clampSpeed(field, next);
       if (limited === target[field] && !speedStatus.textContent) return;
       target[field] = limited;
-      queuedSpeed = { scope, target };
     } else {
       for (const axis of speedAxes) target[axis.field] = 0;
+    }
+    void enqueueSpeed(scope, target, !field);
+  }
+
+  function enqueueSpeed(scope, target, zero) {
+    if (zero) {
       queuedZero = { scope, target, zero: true };
       queuedSpeed = undefined;
+    } else {
+      queuedSpeed = { scope, target };
     }
     speedStatus.textContent = "";
     renderSpeed();
-    void sendSpeed();
+    return sendSpeed();
   }
 
   async function waitForManualStart() {
@@ -751,7 +801,11 @@ if (element("walk-actions")) {
     dropLease();
   }
   window.addEventListener("pagehide", leaveMotion);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) leaveMotion(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) leaveMotion();
+    else if (pendingCancelRefresh) scheduleRefresh();
+    else if (manualCancellationPending() && !withdrawing && !busy && !consoleChanged) void run(findOriginal);
+  });
 
   async function readSupport(selected) {
     if (!original?.manual || selected.state !== "Active" || !selected.executions?.length) return;
@@ -792,6 +846,7 @@ if (element("walk-actions")) {
 
   function runSummary() {
     if (withdrawing) return "Cancelling skill…";
+    if (acceptedCancellationPending()) return "Cancellation in progress.";
     const unconfirmedStop = stopPending() && runEnded(walkTask?.state);
     if (message && !unconfirmedStop) return message;
     if (busy) return "Checking the run…";
@@ -827,6 +882,10 @@ if (element("walk-actions")) {
       TimedOut: "Run timed out.",
     }[walkTask.state];
     if (!result) return "";
+    if (unconfirmedStop && original.manual && original.action === "cancel") {
+      const next = retryRelease.hidden ? "Check the original request in Run details." : "Retry device release in Run details.";
+      return `${result} Cancellation is unconfirmed. ${next}`;
+    }
     const release = handback.dataset.state === "confirmed"
       ? (checkHandback.hidden || unconfirmedStop ? "Device released." : "Device released. Check the original request in Run details.")
       : !retryRelease.hidden ? "Device release is unconfirmed. Retry device release in Run details."
@@ -838,15 +897,16 @@ if (element("walk-actions")) {
     return [result, release, request].filter(Boolean).join(" ");
   }
 
-  const updateWalkActions = () => {
+  updateWalkActions = () => {
     const pending = original?.pending;
     const active = walkTask?.state === "Active";
     const canCancelReleased = original?.manual && ["submit", "withdraw"].includes(original.action)
       && linkedRun(walkTask) && runEnded(walkTask.state);
     action.disabled = busy || sendingSpeed || withdrawing || !checked || Boolean(pending) || active || !action.options.length;
-    start.disabled = action.disabled || Boolean(lease);
-    command.disabled = sendCommand.disabled = busy || withdrawing || !checked || Boolean(pending) || active || Boolean(lease) || !action.options.length;
-    stop.disabled = withdrawing || (preparing ? preparing.cancelled
+    start.disabled = action.disabled || Boolean(lease) || !skillServiceAvailable();
+    command.disabled = sendCommand.disabled = busy || withdrawing || !checked || Boolean(pending) || active
+      || Boolean(lease) || !action.options.length || !skillServiceAvailable();
+    stop.disabled = withdrawing || acceptedCancellationPending() || (preparing ? preparing.cancelled
       : !original || (checked && !active && !pending && !canCancelReleased));
     stop.hidden = !active && !pending && !preparing && !withdrawing && stop.disabled;
     checkHandback.disabled = busy || withdrawing;
@@ -857,8 +917,11 @@ if (element("walk-actions")) {
     const summary = runSummary();
     if (status.textContent !== summary) status.textContent = summary;
     status.hidden = !summary;
+    const voiceTicket = voiceFeedback && voiceFeedback.original === original?.original ? voiceFeedback.ticket : original?.turn;
+    if (voiceTicket) showVoiceExecution?.(voiceTicket, taskState.textContent, summary);
     recover.disabled = busy || sendingSpeed || withdrawing || !original;
-    retry.disabled = busy || sendingSpeed || withdrawing || (original?.manual && !lease && !withdrawalRequested(original));
+    retry.disabled = busy || sendingSpeed || withdrawing || acceptedCancellationPending()
+      || (original?.manual && !lease && !withdrawalRequested(original));
     renderSpeed();
   };
 
@@ -935,7 +998,7 @@ if (element("walk-actions")) {
       : executions?.find(item => item.execution_id === owner && item.grant_owner === owner);
   };
 
-  const showMotionHandback = (task) => {
+  const showMotionHandback = (task, refreshing = false) => {
     if (!runEnded(task.state) || !linkedRun(task)) {
       handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
       delete handback.dataset.state;
@@ -948,32 +1011,68 @@ if (element("walk-actions")) {
     }
     const stillCurrent = () => matches(walkTask) && linkedRun(walkTask)
       && original?.original === saved?.original
+      && original?.action === saved?.action
       && motionHandbackRequest?.request === request;
+    const explicitCancel = saved?.manual && saved.action === "cancel";
+    const cancellationPending = explicitCancel && saved.pending;
     handback.hidden = checkHandback.hidden = false;
     retryRelease.hidden = true;
-    if (!handback.dataset.state) handback.textContent = "Checking device release…";
+    if (!refreshing && !handback.dataset.state) {
+      handback.textContent = cancellationPending ? "Checking cancellation…" : "Checking device release…";
+    }
     const request = (async () => {
+      let readFailure;
       try {
         const result = await readHandback(task.task_id);
         if (!stillCurrent()) return;
-        if (result.status !== 200 || result.value.task_id !== task.task_id) throw Error();
+        if (result.status !== 200) readFailure = result.value?.detail;
+        if (result.status !== 200 || result.value?.task_id !== task.task_id) throw Error();
         const { settled, executions } = result.value;
         const needsOriginal = settled && saved?.original && !saved.pending && !settledOriginal(saved);
         const originalExecution = originalCancelExecution(task, executions);
-        const cancellation = originalExecution?.cancel;
-        const cancelRetry = originalExecution?.cancel_retry;
+        const observedCancel = originalExecution?.cancel;
+        const knownCancel = walkTask.cancel;
+        const wrongNumber = knownCancel?.number && observedCancel?.number && knownCancel.number !== observedCancel.number;
+        const cancellation = wrongNumber ? undefined : observedCancel;
+        const cancelRetry = wrongNumber ? undefined : originalExecution?.cancel_retry;
+        const displayedCancellation = cancellation ?? knownCancel;
+        if (explicitCancel && displayedCancellation?.number) {
+          walkTask.cancel = displayedCancellation;
+          if (isAcceptedCancellation(displayedCancellation)) retry.hidden = true;
+          else if (isAcceptedCancellation(knownCancel)
+              && ["pending", "unconfirmed"].includes(displayedCancellation.state)) retry.hidden = false;
+        }
         const cancellationConfirmed = cancellation?.state === "confirmed" || cancelRetry?.state === "confirmed";
-        const cancellationPending = saved?.manual && saved.action === "cancel" && saved.pending;
+        const latestCancellation = cancelRetry ?? displayedCancellation;
+        const awaitingRegistration = !cancelRetry && cancellation?.state === "unconfirmed"
+          && originalExecution?.handback_recovery_status === "ready";
+        if (cancellationPending && original === saved && latestCancellation?.number
+            && (latestCancellation.state === "pending" || awaitingRegistration)) {
+          if (pendingCancelRefresh?.saved !== saved || !matches(pendingCancelRefresh.task)
+              || pendingCancelRefresh.number !== latestCancellation.number
+              || (pendingCancelRefresh.registrationUntil !== undefined) !== awaitingRegistration) {
+            pendingCancelRefresh = { task, saved, number: latestCancellation.number,
+              registrationUntil: awaitingRegistration ? performance.now() + BROWSER_READ_TIMEOUT_MS : undefined };
+          }
+        } else if (pendingCancelRefresh?.saved === saved) {
+          pendingCancelRefresh = undefined;
+        }
         const needsRecovery = !settled || (cancellationPending && !cancellationConfirmed);
-        const confirmed = executions.some(item => item.status === "Handback confirmed" || item.acquisition?.handed_back
-          || item.recovery?.handed_back) || cancellationConfirmed;
+        const confirmed = cancellationConfirmed || (!explicitCancel && executions.some(item =>
+          item.status === "Handback confirmed" || item.acquisition?.handed_back || item.recovery?.handed_back));
         const denied = executions.find(item => item.status === "Acquisition denied");
-        handback.textContent = settled
-          ? (confirmed ? "Device release confirmed." : denied?.evidence || "No device operation recorded.")
-          : "Device release is unconfirmed.";
+        if (settled && confirmed) {
+          handback.textContent = explicitCancel ? "Cancellation confirmed." : "Device release confirmed.";
+        } else if (cancellationPending) {
+          handback.textContent = acceptedCancellationPending() ? "Cancellation in progress." : "Cancellation is unconfirmed.";
+        } else {
+          handback.textContent = settled ? denied?.evidence || "No device operation recorded." : "Device release is unconfirmed.";
+        }
         const followup = executions.find(item => item.recovery);
         if (followup) handback.append(document.createElement("br"), recoveryText(followup.recovery));
-        if (cancellation) handback.append(document.createElement("br"), cancellationText(cancellation));
+        if (displayedCancellation?.number) {
+          handback.append(document.createElement("br"), cancellationText(displayedCancellation));
+        }
         if (cancelRetry) {
           const latest = cancellationRetryRow(cancelRetry);
           handback.append(latest);
@@ -985,7 +1084,7 @@ if (element("walk-actions")) {
           message = "";
           retry.hidden = true;
         }
-        const recoveryExecutions = cancellationPending ? [originalExecution].filter(Boolean) : executions;
+        const recoveryExecutions = cancellationPending ? [wrongNumber ? undefined : originalExecution].filter(Boolean) : executions;
         const eligible = recoveryExecutions.find(item => item.handback_recovery_status === "ready"
           && typeof item.recover_execution === "string"
           && (!cancellationPending || typeof item.after_cancel_release === "string"));
@@ -999,7 +1098,7 @@ if (element("walk-actions")) {
             void run(() => recoverRelease(task, saved, eligible));
           }
         };
-        if (settled) {
+        if (settled && (!cancellationPending || cancellationConfirmed)) {
           handback.dataset.state = confirmed ? "confirmed" : denied ? "denied" : "settled";
           if (message === handbackRequired) message = "";
         } else {
@@ -1023,10 +1122,17 @@ if (element("walk-actions")) {
         if (stillCurrent()) {
           delete handback.dataset.state;
           handback.textContent = "Device release could not be checked.";
+          if (typeof readFailure === "string" && readFailure) handback.append(document.createElement("br"), readFailure);
+          if (walkTask.cancel?.number) {
+            handback.append(document.createElement("br"), cancellationText(walkTask.cancel));
+          }
           retryRelease.hidden = true;
         }
       } finally {
-        if (stillCurrent()) updateWalkActions();
+        if (stillCurrent()) {
+          updateWalkActions();
+          scheduleRefresh();
+        }
       }
     })().finally(() => {
       if (motionHandbackRequest?.request === request) motionHandbackRequest = undefined;
@@ -1077,9 +1183,23 @@ if (element("walk-actions")) {
   const scheduleRefresh = () => {
     clearTimeout(refresh);
     const selected = walkTask;
-    if (selected?.state !== "Active") return;
+    const readPendingCancel = () => pendingCancelRefresh && pendingCancelRefresh.saved === original
+      && runEnded(selected?.state) && linkedRun(selected) && !document.hidden
+      && pendingCancelRefresh.task.task_id === selected.task_id
+      && pendingCancelRefresh.task.revision === selected.revision
+      && pendingCancelRefresh.task.state === selected.state
+      && pendingCancelRefresh.task.executions[0] === selected.executions?.[0]
+      && (pendingCancelRefresh.registrationUntil === undefined
+        || performance.now() < pendingCancelRefresh.registrationUntil);
+    if (selected?.state !== "Active" && !readPendingCancel()) return;
     refresh = setTimeout(async () => {
       if (walkTask !== selected) return;
+      if (selected.state !== "Active") {
+        if (!readPendingCancel()) return;
+        if (!busy && !withdrawing && checked) await showMotionHandback(selected, true);
+        else scheduleRefresh();
+        return;
+      }
       if (!busy && !sendingSpeed && !withdrawing && checked && linkedRun(selected) && !taskRefreshRequest) {
         taskRefreshRequest = call(`/api/tasks/${encodeURIComponent(selected.task_id)}`, {
           signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
@@ -1111,6 +1231,11 @@ if (element("walk-actions")) {
 
   const setWalkTask = (value, kind, select = false) => {
     const previous = walkTask;
+    if (!value.cancel && previous?.cancel && linkedRun(previous)
+        && previous.task_id === value.task_id && previous.revision === value.revision
+        && previous.executions?.[0] === value.executions?.[0]) {
+      value = { ...value, cancel: previous.cancel };
+    }
     if (kind === "submission") submissionReceipt = { id: original.original, taskId: value.task_id };
     walkTask = value;
     if (previous?.task_id === value.task_id && previous.state === "Active" && runEnded(value.state) && !stopPending()) {
@@ -1172,7 +1297,11 @@ if (element("walk-actions")) {
 
   const showUncertain = (saved, detail) => {
     if (original !== saved) return;
-    retry.hidden = false;
+    retry.hidden = acceptedCancellationPending();
+    if (retry.hidden) {
+      display("Cancellation in progress.");
+      return;
+    }
     display(withdrawalRequested(saved)
       ? "Cancellation was not confirmed. Check the original request in Run details."
       : saved.manualStart?.pending && saved.manualStart.velocity ? "The speed update is unconfirmed. Check the original request in Run details."
@@ -1239,7 +1368,7 @@ if (element("walk-actions")) {
       }
       stageMessage = query?.value.detail ?? "The original skill start could not be checked.";
     }
-    checked = false;
+    checked = Boolean(linkedRun(walkTask));
     updateWalkActions();
     let result;
     try {
@@ -1286,12 +1415,14 @@ if (element("walk-actions")) {
         result = saved.manual && !withdrawal
           ? await motionRequest("submit", Uint8Array.from(body))
           : await postOriginalId(`/api/motion/${saved.action}`, body);
-        if (!manualCancel || (result.value.disposition !== "PendingReconciliation"
-            && result.value.cancel?.state !== "pending")) break;
+        const { cancel, disposition } = result.value;
+        // A successful acknowledgement is followed by readback. Only an explicit unsettled rejection may be retried here.
+        if (!manualCancel || cancel?.number || result.status !== 422 || disposition !== "PendingReconciliation") break;
         await new Promise(resolve => setTimeout(resolve, 150));
       } while (original === saved && !consoleChanged && !document.hidden && performance.now() < until);
     } catch {
-      showUncertain(saved);
+      if (manualCancel && original === saved && !consoleChanged && !document.hidden) await findOriginal();
+      else showUncertain(saved);
       return;
     }
     if (original !== saved || consoleChanged) return;
@@ -1377,6 +1508,8 @@ if (element("walk-actions")) {
     preparing = { cancelled: false };
     updateWalkActions();
     const result = await motionRequest("prepare", skill, "text/plain");
+    // The plain Prepare reaches the same Task service as the preflight.
+    if (result.status === 503) reportRuntimeUnavailable();
     const cancelled = preparing.cancelled;
     preparing = undefined;
     if (cancelled) return;
@@ -1419,7 +1552,11 @@ if (element("walk-actions")) {
     withdrawing = true;
     if (lease) dropLease();
     retry.hidden = true;
-    retain({ ...original, action: kind, pending: true });
+    if (kind === "cancel" && original.manual && original.action !== "cancel" && !handback.hidden) {
+      delete handback.dataset.state;
+      handback.textContent = "Checking cancellation…";
+    }
+    if (original.action !== kind || !original.pending) retain({ ...original, action: kind, pending: true });
     updateWalkActions();
     try {
       await sendOriginal();
@@ -1458,7 +1595,7 @@ if (element("walk-actions")) {
       if (preparing.cancelled) return;
       preparing = undefined;
     }
-    if (!document.hidden && !consoleChanged) await operation();
+    if (!document.hidden && skillServiceAvailable()) await operation();
   });
 
   runVoiceSkill = (turn, current, cancel) => {
@@ -1484,6 +1621,7 @@ if (element("walk-actions")) {
         return;
       }
       if (result?.status !== 200) {
+        if (result?.status === 503) void checkRuntime();
         display("The voice request is unconfirmed. Check the original request in Run details.", result?.value.detail);
         return;
       }
@@ -1495,6 +1633,55 @@ if (element("walk-actions")) {
         else await withdraw("withdraw");
       }
     });
+  };
+
+  voiceMotionContext = () => {
+    const startAvailable = !sendCommand.disabled && !controlInUse?.();
+    if (walkTask?.state !== "Active" || !linkedRun(walkTask) || !lease || original.action !== "submit") {
+      return { startAvailable };
+    }
+    const scope = activeSpeedScope();
+    const walk = scope ? Object.fromEntries(speedAxes.map(({ field, targetField }) => {
+      const [min, max] = support.walk_control[field];
+      return [targetField, [Math.ceil(min * 1000), Math.floor(max * 1000)]];
+    })) : undefined;
+    if (walk) {
+      walk.adopted = Object.fromEntries(speedAxes.map(({ field, targetField }) =>
+        [targetField, Math.round(support.last_adoption.commanded_velocity[field] * 1000)]));
+    }
+    return {
+      startAvailable: false, lease, original: original.original, scope,
+      run: { skill_id: original.skill, phase: support?.phase, walk },
+    };
+  };
+
+  runVoiceMotion = (turn, motion, context, current, cancel) => {
+    if (motion.kind === "start") {
+      return context?.startAvailable ? runVoiceSkill(turn, current, cancel) : undefined;
+    }
+    if (!current() || consoleChanged || !context?.run || context.lease !== lease
+        || !linkedRun(walkTask) || walkTask.state !== "Active" || original.original !== context.original
+        || original.action !== "submit") return;
+    if (motion.kind === "status") {
+      voiceFeedback = { ticket: turn, original: original.original };
+      return readSupport(walkTask);
+    }
+    if (motion.kind === "cancel" && !stop.disabled) {
+      voiceFeedback = { ticket: turn, original: original.original };
+      return withdraw();
+    }
+    const scope = activeSpeedScope();
+    if (!scope || scope !== context.scope || !canAdjustSpeed() || !document.hasFocus()) return;
+    const zero = motion.kind === "stop";
+    if (!zero && motion.kind !== "set_velocity") return;
+    const target = {};
+    for (const { field, targetField } of speedAxes) {
+      const raw = zero ? 0 : motion.target?.[targetField];
+      if (!Number.isSafeInteger(raw) || Math.round(clampSpeed(field, raw / 1000) * 1000) !== raw) return;
+      target[field] = raw / 1000;
+    }
+    voiceFeedback = { ticket: turn, original: original.original };
+    return enqueueSpeed(scope, target, zero);
   };
 
   action.addEventListener("change", updateWalkActions);
@@ -1559,7 +1746,8 @@ if (element("walk-actions")) {
   };
   walkReady = (async () => {
     await loadActions();
-    if (restoreReleasedRun(original) || (original && !settledOriginal(original) && (!original.pending || original.turn))) {
+    if (restoreReleasedRun(original) || manualCancellationPending()
+        || (original && !settledOriginal(original) && (!original.pending || original.turn))) {
       await run(findOriginal);
     }
   })();
@@ -1837,7 +2025,7 @@ if (releaseForm) {
     const range = gimbalRange(controlSession, headAxis);
     if (controlSession?.gimbal_control?.roll_deg && range) {
       [jogPosition.min, jogPosition.max] = range;
-      element("jog-range").textContent = `${range[0]} … ${range[1]}°`;
+      element("jog-range").textContent = `${formatMeasurement(range[0])} … ${formatMeasurement(range[1], "°")}`;
       element("jog-measured").textContent = jogTarget.textContent = "—";
       delete jogPosition.dataset.measuredStart;
       readGimbalPosition();
@@ -1845,7 +2033,8 @@ if (releaseForm) {
     }
     const limit = jointLimit(jointMode);
     element("jog-measured").textContent = limit ? "Waiting for feedback" : "—";
-    element("jog-range").textContent = limit ? `${limit.min_rad} … ${limit.max_rad} rad` : "—";
+    element("jog-range").textContent = limit
+      ? `${formatMeasurement(limit.min_rad)} … ${formatMeasurement(limit.max_rad, " rad")}` : "—";
     jogTarget.textContent = "—";
     delete jogPosition.dataset.measuredStart;
     if (limit) {
@@ -1920,10 +2109,10 @@ if (releaseForm) {
     const measured = Number.isFinite(angle);
     const reference = headAxis === "Pitch" ? gimbalPitchReference(measuredFrame?.estimate) : undefined;
     element("jog-measured").textContent = measured
-      ? `${angle.toFixed(3)}°${reference ? ` (${reference})` : ""}` : "—";
+      ? `${formatMeasurement(angle, "°")}${reference ? ` (${reference})` : ""}` : "—";
     if (!frame || !measured) delete jogPosition.dataset.measuredStart;
     if (!frame || (!sliderRun && !jogPosition.matches(":active"))) {
-      jogTarget.textContent = Number.isFinite(target) ? target.toFixed(3) : "—";
+      jogTarget.textContent = formatMeasurement(target);
       if (frame && measured) {
         jogPosition.value = angle;
         jogPosition.dataset.measuredStart = "true";
@@ -1976,7 +2165,7 @@ if (releaseForm) {
     const [min, max] = range;
     // The native range widget can round its value beyond an exact provider endpoint.
     const angle = Math.min(max, Math.max(min, value));
-    jogTarget.textContent = angle.toFixed(3);
+    jogTarget.textContent = formatMeasurement(angle);
     nextPosition = { current, joint, angle, gimbal, epoch: sliderEpoch };
     sliderRun ??= moveSlider().finally(() => {
       sliderRun = undefined;
@@ -2465,7 +2654,7 @@ function observationStatus(state, text) {
 function showMotorMeasurements(binding, position, ageUnknown = false) {
   const angleFor = (name, expected) => binding && binding === expected ? position(name) : undefined;
   const measured = (angle) => Number.isFinite(angle)
-    ? `${angle.toFixed(3)} rad${ageUnknown ? " · source age unknown" : ""}` : "—";
+    ? `${formatMeasurement(angle, " rad")}${ageUnknown ? " · source age unknown" : ""}` : "—";
   if (jointMode?.joint_limits?.length) {
     const joint = element("jog-joint").value;
     const target = element("jog-position");
@@ -2502,11 +2691,11 @@ function showGimbalPose(binding, frame, expires) {
   if (body) gimbalBodyExpiry = setTimeout(() => showGimbalPose(binding, frame, expires), Math.ceil(remaining));
   const estimate = frame?.estimate;
   const pitchReference = gimbalPitchReference(estimate);
-  const pitch = estimate && `Pitch ${estimate.pitch_deg}°${pitchReference ? ` (${pitchReference})` : ""}`;
+  const pitch = estimate && `Pitch ${formatMeasurement(estimate.pitch_deg, "°")}${pitchReference ? ` (${pitchReference})` : ""}`;
   element("observation-gimbal-pose").textContent = [
-    estimate && `Yaw ${estimate.yaw_deg}°`, pitch,
-    body && `Roll ${body.roll_deg}° · Roll rate ${body.roll_rate_deg_per_s}°/s`,
-    estimate && `Yaw rate ${estimate.yaw_rate_deg_per_s}°/s`,
+    estimate && `Yaw ${formatMeasurement(estimate.yaw_deg, "°")}`, pitch,
+    body && `Roll ${formatMeasurement(body.roll_deg, "°")} · Roll rate ${formatMeasurement(body.roll_rate_deg_per_s, "°/s")}`,
+    estimate && `Yaw rate ${formatMeasurement(estimate.yaw_rate_deg_per_s, "°/s")}`,
   ].filter(Boolean).join(" · ") || "Pose unavailable";
   showGimbalMeasurements(binding, !body && frame?.body_joints ? { ...frame, body_joints: undefined } : frame, expires);
 }
@@ -2522,7 +2711,7 @@ function showObservations(value, requestedAt) {
   const inertialSource = element("body-inertial-source");
   if (inertialSource) {
     const sample = value.body_feedback;
-    const vector = (values) => values?.map(part => part.toFixed(3)).join(", ") ?? "—";
+    const vector = (values) => values?.map(part => formatMeasurement(part)).join(", ") ?? "—";
     element("body-motion-angular-velocity").textContent = vector(sample?.angular_velocity_rad_per_s);
     element("body-motion-gravity").textContent = vector(sample?.projected_gravity);
     inertialSource.textContent = sample
@@ -2582,8 +2771,8 @@ function showObservations(value, requestedAt) {
     const row = document.createElement("li");
     const measured = reading.Measured;
     const facts = measured ? [
-      measured.position_rad == null ? "Position unavailable" : `${measured.position_rad} rad`,
-      measured.velocity_rad_per_s == null ? "Velocity unavailable" : `${measured.velocity_rad_per_s} rad/s`,
+      measured.position_rad == null ? "Position unavailable" : formatMeasurement(measured.position_rad, " rad"),
+      measured.velocity_rad_per_s == null ? "Velocity unavailable" : formatMeasurement(measured.velocity_rad_per_s, " rad/s"),
       measured.torque_enabled ? "Torque on" : "Torque off",
       measured.alarm ? "Alarm active" : "No alarm",
     ] : [reading.Fault.kind, reading.Fault.detail];
@@ -2630,7 +2819,10 @@ element("lookup").addEventListener("submit", async (event) => {
   }
 });
 updateFields();
-if (document.body.dataset.taskConfigured === "true") void walkReady.then(checkRuntime);
+if (document.body.dataset.taskConfigured === "true") {
+  void walkReady.then(checkRuntime);
+  if (updateWalkActions) document.addEventListener("visibilitychange", checkRuntime);
+}
 if (element("observations")) void checkObservations();
 
 function showPreviewState(status, text, state) {
@@ -2813,11 +3005,13 @@ for (const panel of document.querySelectorAll("[data-tactile-origin]")) {
       let rows;
       if (identity.kind === "pressure") {
         const revision = identity.configuration.calibration_revision;
-        reading.textContent = sample.newtons == null ? `${sample.mv} mV` : `${sample.newtons} N`;
+        const voltage = formatMeasurement(sample.mv, " mV");
+        const force = sample.newtons == null ? undefined : formatMeasurement(sample.newtons, " N");
+        reading.textContent = force ?? voltage;
         rows = [
-          `Raw ${sample.raw} counts · Scale ${sample.mv_per_count} mV / count`,
-          `${sample.mv} mV`,
-          sample.newtons == null ? "Force unavailable" : `${sample.newtons} N`,
+          `Raw ${sample.raw} counts · Scale ${formatMeasurement(sample.mv_per_count, " mV / count")}`,
+          voltage,
+          force ?? "Force unavailable",
           revision == null ? "Calibration unavailable" : `Calibration ${revision}`,
           `Read ${sample.read_start_ns}–${sample.read_end_ns} source ns`,
         ];

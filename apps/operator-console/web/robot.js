@@ -295,7 +295,7 @@ SPDX-License-Identifier: GPL-3.0-only
     const defaultYaw = -0.55, defaultPitch = -1.20;
     let yaw = defaultYaw, pitch = defaultPitch, zoom = 1;
     function draw(picking = false) {
-      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.071, 0.106, 0.145, 1]));
+      gl.clearColor(...(picking ? [0, 0, 0, 1] : [0.129, 0.086, 0.153, 1]));
       gl.uniform1i(uniforms.picking, picking);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -457,13 +457,19 @@ SPDX-License-Identifier: GPL-3.0-only
         if (motionStatus.textContent !== label) motionStatus.textContent = label;
       }
       function showMotionSample(frame, sample) {
+        voiceBody = {
+          observedAt: performance.now(),
+          value: { position_m: frame.root_position_m, orientation_wxyz: frame.root_orientation_wxyz,
+            projected_gravity: frame.projected_gravity },
+        };
         for (const [key, field] of Object.entries(fields)) {
-          field.textContent = frame[key]?.map(value => value.toFixed(3)).join(", ") ?? "Unavailable in frame";
+          field.textContent = frame[key]?.map(value => formatMeasurement(value)).join(", ") ?? "Unavailable in frame";
         }
         motionSource.textContent = `Robot pose feed · ${frame.binding} · sample ${sample} ns`;
         setMotionStatus("available", "Live");
       }
       function clearMotionSample(state, label) {
+        voiceBody = undefined;
         for (const field of Object.values(fields)) field.textContent = "—";
         motionSource.textContent = "Robot pose feed";
         setMotionStatus(state, label);
@@ -485,7 +491,7 @@ SPDX-License-Identifier: GPL-3.0-only
             lastSample = sample;
             draw();
             const base = element("robot-base");
-            base.textContent = `Last base XYZ (m) · ${frame.root_position_m.map(v => v.toFixed(3)).join(", ")}`;
+            base.textContent = `Last base XYZ (m) · ${frame.root_position_m.map(value => formatMeasurement(value)).join(", ")}`;
             base.hidden = false;
             sampleDetail.textContent = `Last sample · ${sample} ns · ${frame.binding}`;
             poseDetails.hidden = false;
