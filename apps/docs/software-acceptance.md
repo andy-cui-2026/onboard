@@ -90,7 +90,7 @@ Run again with `withdraw` in a fresh evidence directory. The runner calls the ma
 
 ## ARM64 board build
 
-Prepare the pinned Rust toolchain and its `aarch64-unknown-linux-gnu` target. The locked cross compiler is Ubuntu `gcc-15-aarch64-linux-gnu 15.2.0-16ubuntu1cross1` with `binutils-aarch64-linux-gnu 2.46-3ubuntu2.1`. Prepare an AArch64 Rocky Linux 9 sysroot from `glibc-2.34-290.el9_9`, `glibc-devel-2.34-290.el9_9` and `libgcc-11.5.0-17.el9_9`. Use Rocky's merged `/usr` layout with `/lib` and `/lib64` resolving to `usr/lib` and `usr/lib64` inside the sysroot. The command checks the exact compiler, linker, startup objects and libraries listed in [the link input lock](../inputs/arm64-link-inputs.sha256). [Rocky Linux 9 package repositories](https://dl.rockylinux.org/pub/rocky/9/)
+Prepare the pinned Rust toolchain and its `aarch64-unknown-linux-gnu` target. The locked cross compiler is Ubuntu `gcc-15-aarch64-linux-gnu 15.2.0-16ubuntu1cross1` with `binutils-aarch64-linux-gnu 2.46-3ubuntu2.1`. Prepare an AArch64 Rocky Linux 9 sysroot from `glibc-2.34-290.el9_9`, `glibc-devel-2.34-290.el9_9` and `libgcc-11.5.0-17.el9_9`. Use Rocky's merged `/usr` layout with `/lib` and `/lib64` resolving to `usr/lib` and `usr/lib64` inside the sysroot. The command checks the exact compiler, linker, startup objects and libraries listed in [the link input lock](../inputs/arm64-link-inputs.sha256). [Rocky Linux 9 package repositories](https://download.rockylinux.org/pub/rocky/9/)
 
 Populate the Cargo archive cache before going offline. Run the build from two clean checkouts with separate Cargo caches and temporary directories and compare the executables with `cmp`.
 

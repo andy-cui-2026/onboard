@@ -80,10 +80,10 @@ host. The check verifies both archives against the workspace lock and remaps bui
 ## Open a local simulation
 
 Use the Linux x86-64 computer that will run MuJoCo and display the Console.
-桌面运行包使用随包 Python 依赖和系统 CPython 3.12。首次下载、验证和启动请走
-[Linux 桌面发行包说明](../docs/simulation.md#安装-linux-桌面发行包)。
-开发者也可按[源码构建说明](../docs/simulation.md#从固定源码构建并运行)
-生成并启动同版程序。
+The runtime includes its Python dependencies and uses the host's CPython 3.12.
+To download, verify, and launch it, follow the [Linux quick start](../docs/simulation.md#run-on-linux).
+To compile and run the matching executables, follow the
+[source build guide](../docs/simulation.md#build-from-source).
 
 The launcher prints the local Console URL. Open it in your browser or let a
 configured desktop Profile open it. **Change target** selects one target at a

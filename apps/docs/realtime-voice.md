@@ -5,8 +5,22 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Assistant voice in the Operator Console
 
-Build the ARM64 Console and `realtime-relay` with `apps/build/arm64.sh` and the
-same approved linker and sysroot used for the other Board applications.
+## Build for your target
+
+- **Linux x86-64 MuJoCo.** Use the Console from the Linux runtime and build
+  its matching Relay with `build_application realtime-relay` in the
+  [Linux source build guide](../../docs/simulation.md#build-the-three-programs).
+  The simulation launcher takes the
+  [Realtime voice profile](../../docs/simulation.md#realtime-voice) and starts
+  the Relay under its assigned service identity.
+- **RK3576 ARM64 Board Runtime.** Build the Console and Relay with
+  `apps/build/arm64.sh` and the approved linker and sysroot used for the
+  other Board applications.
+
+## Configure a directly managed relay
+
+Use the following configuration when launching the Relay through your own
+service manager.
 
 Start the relay as its dedicated deployment identity using
 `onboard-realtime-relay serve --config <profile.json>`. The version 1
@@ -40,6 +54,8 @@ directory refuses new preparations until an entry has aged and the relay
 confirms that the ticket cannot resolve again. Task Runtime still owns original
 dispositions and their query window. Older entries retain the exact Task request
 and do not use the relay during recovery.
+
+## Use Assistant voice
 
 Use a private loopback Console listener. For a remote browser, publish the
 Console and its configured media routes through the approved HTTPS ingress.

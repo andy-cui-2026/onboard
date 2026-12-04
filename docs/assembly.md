@@ -28,23 +28,30 @@ target/release/onboard assemble \
   --output release
 ```
 
-安装器将当前安装的选择与证据交给同批 Fleet Control 校验。
-安装器构建记录的 `sdk_inputs` 为空。
+The installer passes the selected inputs and evidence to the matching Fleet
+Control for validation. The installer build record has empty `sdk_inputs`.
 
-## 接收板端 Control 制品
+<a id="接收板端-control-制品"></a>
 
-从同一固定 Robot Control 主线批次取 Linux AArch64 的 `robot-control`
-和 `gimbal-control`。将 ELF 放入正常的 `--inputs` 目录，沿原
-`--build-records` 和批准摘要接收供方的构建记录。每条记录包含
-`repository`、`source_commit`、`source_tree`、`version`、
-`contract_version`、`platform`、制品 `sha256`、`evidence_sha256` 和
-`sdk_inputs`。`role` 分别填写 `robot-control` 和 `gimbal-control`，
-与锁定输入中的制品 ID 对应。`contract_version` 沿用 `1`。两份记录的提交、树和版本一致，ELF 摘要各自独立。
-两份记录都采用 Board Runtime 锁定的 HWI 与 Robot Control SDK。`robot-control` 同时采用配套的 Skill SDK 和 Task API。
+## Supply the Board Control executables
 
-在原 Board Runtime Profile 中选择 `control-v2` 原生配置。机身与云台继续
-通过原服务入口读取各自的 `hardware` 设置，沿原 `check-config` 核对配置。
-保留供方每个角色的依赖图及对应证据原件。
+Use the Linux AArch64 `robot-control` and `gimbal-control` executables from
+the same pinned Robot Control main revision. Place the ELFs in the
+`--inputs` directory and pass the supplier's approved records through
+`--build-records` and `--build-records-sha256`. Each record contains
+`repository`, `source_commit`, `source_tree`, `version`, `contract_version`,
+`platform`, the artifact `sha256`, `evidence_sha256`, and `sdk_inputs`.
+Set `role` to the matching locked artifact ID, `robot-control` or
+`gimbal-control`, and use `contract_version` `1`. Both records share the
+commit, tree, and version. Each has its own executable digest.
+
+Both executables use the Board Runtime's locked Hardware Interface and
+Robot Control SDK archives. `robot-control` also uses the matching Skill
+SDK and Task API. Select the native `control-v2` configuration in the Board
+Runtime profile. The body and gimbal services each read their own
+`hardware` settings through their normal entry point. Use `check-config`
+to verify them and retain the supplier's dependency graph and evidence
+for each role.
 
 For an installed `gimbal-control` provider, select file configuration in the
 profile. Supply the USB endpoint, baud rate, VID, PID, serial, watchdog,
@@ -146,10 +153,11 @@ records without a selector. It checks each provider dependency against a
 selected component in the same or preceding layer and rejects a cycle between
 SDK components. Managed Skill Runtime artifacts come from Skill Execution and
 declare only the digest of the single Robot Control SDK pin.
-板端 `robot-control` 和 `gimbal-control` 使用同一 Robot Control 供方发行的
-两个角色构建记录。两个角色的 `sdk_inputs` 均包含锁定的 Hardware Interface 和 Robot Control SDK。
-`robot-control` 还锁定同批 Skill SDK 和 Task API，用于只读运动资格校验。
-Skill Runtime 的正式交接也应选用这份 Robot Control SDK。
+Board `robot-control` and `gimbal-control` use separate role records from
+the same Robot Control release. Their `sdk_inputs` pin the same Hardware
+Interface and Robot Control SDK archives. `robot-control` also pins the
+matching Skill SDK and Task API for read-only motion qualification. Use
+the same Robot Control SDK when selecting the Skill Runtime handoff.
 The external `release.json` carries the
 resolved build records, the approved records file SHA-256, and the Board
 Runtime archive SHA-256. Assembly checks SDK and payload bytes and computes
@@ -158,13 +166,16 @@ and stages its payload in one read before publishing the complete image.
 The same fixed inputs reproduce the manifest and archive. Install and inspect
 report the build records file SHA-256 and the resolved supply pins.
 
-正式板包中的 HWI 可执行项由批准的构建记录确定通信和配置版本。相机使用
-`ONBCAM01` / `hwi-camera-config-v1`，触觉使用 `ONBTAC01` / `hwi-tactile-config-v2`，
-机身姿态使用 `onboard-body-attitude-v2` / `hwi-attitude-config-v3`。每个制品在发行中
-登记一次，Profile 在 `media` 选用相机和触觉实例，在 `inputs` 选用姿态供方。
-安装器在发布安装前检查 Profile 为各项提供的实际参数。
+Approved build records identify the HWI providers' wire protocols and
+configuration versions. Camera uses `ONBCAM01` with `hwi-camera-config-v1`,
+tactile uses `ONBTAC01` with `hwi-tactile-config-v2`, and body attitude uses
+`onboard-body-attitude-v2` with `hwi-attitude-config-v3`. Register each
+artifact once in the release. Select camera and tactile instances in the
+profile's `media` and the attitude provider in `inputs`. The installer
+validates the selected arguments before publishing the installation.
 
-姿态供方的构建记录绑定同一发行的 Hardware Interface SDK 摘要。
+The attitude provider build record pins the matching Hardware Interface
+SDK digest.
 
 The Board Runtime release records software provenance. Hardware acceptance
 records the exact installed firmware and its pairing with this software
@@ -298,36 +309,45 @@ configures the absolute `socket` and `provider_uid` of the board-local source.
 Set `gravity_norm_tolerance` in the same process setup. Start that source
 first, with a socket directory accessible to Control and owned by the source.
 
-RK3576 使用 HWI 供方时，在 Board Runtime 中登记 `onboard-attitude-provider`。
-选用 HWI 固定主线的 Linux AArch64 ELF 及其构建记录，协议为 `onboard-body-attitude-v2`，
-配置版本为 `hwi-attitude-config-v3`。在 Profile 的普通 `inputs` 中登记同名项并设 `config: null`，
-`arguments` 按 HWI 的 CLI 成对提供两路 IIO、I²C 身份、轴映射、采样率、安装旋转、
-陀螺零偏和时序参数。分别用 `--sample-age-ms`、`--sample-skew-ms` 限制采样年龄和两路时差，
-`--read-budget-ms` 单独约束读取。标定和时序限值取自目标板实测。安装器从 Fleet 的
-`control.device.policy_setup.attitude` 取 socket 和供方 UID，从 Fleet 输入的
-`service_uid` 取读取者 UID。启用 G474 机身姿态时，在其 `hardware.body.attitude`
-引用 Profile `values` 中与 Fleet 共用的 socket 和供方 UID，并在 G474 输入登记
-与 Fleet 不同的 `service_uid`。
-安装器从这两份 Control 配置投影同一个监听地址和两个授权读者。启动时核对服务进程
-的实际有效 UID。供方的参数表省略子命令、`--socket` 和 `--reader-uid`。
-安装时执行 `check-config`，启动时通过同一 `onboard exec` 执行 `serve`，两者使用
-相同的参数。板包可以带相机、触觉和姿态供方，Profile 只登记本机实际启用的实例。
+On RK3576, register `onboard-attitude-provider` from the pinned HWI Linux
+AArch64 build and its build record. It uses `onboard-body-attitude-v2` and
+`hwi-attitude-config-v3`. Add it to the profile's `inputs` with `config: null`.
+Use the HWI CLI's `arguments` pairs for both IIO paths, I²C identities, axis
+mapping, sample rates, mount rotations, gyro biases, and timing. Use
+`--sample-age-ms` to limit observation age and `--sample-skew-ms` to limit
+skew between the two sensors. Use `--read-budget-ms` for the read deadline.
+Set calibration and timing limits from measurements on the target board.
 
-为供方输入登记 `bmi088_iio.accel_scale`、`bmi088_iio.gyro_scale` 和
-`bmi088_iio.trigger_hz`，均为目标板 Profile 批准的正十进制字符串。准备步骤从
-同一供方 `arguments` 读取两路 IIO 路径、十进制 I²C bus/address 和采样率。
-Rootfs 提供 `/usr/lib/mimic/prepare-bmi088-iio`，Boot 与模块提供 `iio-trig-hrtimer`
-及两路 `conversion_capture`。
+The installer gets the socket and provider UID from Fleet's
+`control.device.policy_setup.attitude` and the reader UID from the Fleet
+input's `service_uid`. When G474 uses body attitude, reference the same socket
+and provider UID in `hardware.body.attitude` through the profile's `values`.
+Give the G474 input a different `service_uid`. The installer derives one
+listener address and two authorized readers from those configurations.
+It checks the service's effective UID at startup. Leave the subcommand,
+`--socket`, and `--reader-uid` out of the supplied argument list.
+Installation runs `check-config`. Startup uses the same arguments through
+`onboard exec` to run `serve`. Select only the provider instances used on
+the target board.
 
-将供方与 Fleet 同时登记在系统级 `policy_services.units`。按目标板的设备到位和
-`sys-kernel-config.mount` 排序供方 unit。Fleet unit 的 `Wants=` 和 `After=` 指向
-该供方。启用 G474 机身姿态时，也登记 G474 的 unit，并在它的 `Wants=` 和
-`After=` 中加入同一个供方。将实际读取姿态的 Control 服务通过
-`SupplementaryGroups=onboard-attitude-readers` 加入姿态 socket 专用组。供方以该组
-创建监听 socket，目录只允许读者组遍历，socket 允许组成员连接；供方仍按
-`--reader-uid` 逐连接验证实际 UID。给供方分配可读两路 IIO 的服务账号、独占的 `RuntimeDirectory`、
-`RuntimeDirectoryPreserve=no` 和 `KillMode=control-group`。以同一固定 launcher
-和 activation 路径配置供方 unit，示例中的安装路径和账号由部署替换。
+For the attitude provider input, use the target profile's approved positive
+decimal strings for `bmi088_iio.accel_scale`, `bmi088_iio.gyro_scale`, and
+`bmi088_iio.trigger_hz`. Preparation reads both IIO paths, decimal I²C bus
+and address, and sample rate from the same provider arguments. The root
+filesystem provides `/usr/lib/mimic/prepare-bmi088-iio`. The boot image and
+modules provide `iio-trig-hrtimer` and both `conversion_capture` endpoints.
+
+Add the provider and Fleet to the system `policy_services.units`. Order the
+provider after the required devices and `sys-kernel-config.mount`. Add the
+provider to Fleet's `Wants=` and `After=`. If G474 reads body attitude, do the
+same for its unit. Use `SupplementaryGroups=onboard-attitude-readers` for
+each reader. The provider creates the socket in this group and checks the
+peer UID against `--reader-uid` on each connection. Group members can
+traverse the directory and connect to the socket. Give the provider an
+account with access to both IIO devices, a dedicated `RuntimeDirectory`,
+`RuntimeDirectoryPreserve=no`, and `KillMode=control-group`. Use the same
+installed launcher and activation path for both commands. Substitute the
+deployment's paths and accounts in the example.
 
 ```ini
 [Unit]
@@ -347,19 +367,33 @@ ExecStartPre=+/opt/onboard/onboard exec --activation /var/lib/onboard/activation
 ExecStart=/opt/onboard/onboard exec --activation /var/lib/onboard/activation.json --artifact onboard-attitude-provider
 ```
 
-`ExecStartPre` 以 root 加载模块，再运行 Rootfs 准备命令。命令核对两路 I²C 身份，
-设置并回读量程和采样率，接通 XYZ 扫描、共享 trigger 和两路 buffer。任一步失败，
-systemd 拒绝启动供方。供方从内核的 `conversion_capture` 读取实际采样区间，
-Fleet 只接纳同一 boot 和时间命名空间的 v2 观测。
-Fleet 普通启动时在既有期限内认证连接。Runtime 在开放监听及报告就绪前，用同一连接的新鲜姿态校验实际绑定。对齐期间的 `null` 帧表示仍在等待。
-整包开放 Task 准入前和确认所选安装时，部署入口读取已配置姿态读取者自身的
-`status --config`。Fleet 和启用机身姿态的 G474 均须在同一轮查询中对各自的连接
-报告 `body_feedback_available: true`。观测尚未确认时，部署入口可在本次探针
-截止时间内重读状态。每个管理子进程仅使用剩余时间，到期即拒绝本次确认。
-断连后 Fleet 撤回观测。仅结算启动使用原账本，保持准入关闭，供方缺席时仍可排空。
-现场先排空 Fleet 和已启用的 G474，再停供方。按同一入口重启后重新对齐。
-两路 IIO buffer 在供方退出后仍启用。
-整包换版在关闭原服务前核对新旧安装的两路设备、量程、采样率及触发频率。设置有差异时立即拒绝换版。
+`ExecStartPre` loads the kernel modules as root, then runs the root
+filesystem preparation command. It checks both I²C identities, sets and
+reads back the ranges and sample rates, and enables XYZ scanning, the
+shared trigger, and both buffers. A failed step prevents the provider
+from starting. The provider reads sample intervals from
+`conversion_capture`. Fleet accepts only v2 observations from the same
+boot and time namespace.
+
+On normal startup, Fleet authenticates the connection within its startup
+deadline. The runtime checks fresh attitude data from that connection
+before listening or announcing readiness. A `null` frame means alignment
+is still in progress. Before opening task admission and when confirming
+the selected installation, the deployment command automatically queries
+each configured attitude reader with `status --config`. It confirms the
+installation only when Fleet and any configured G474 reader report
+`body_feedback_available: true` in the same probe round. The command may
+retry within the probe deadline. Each subprocess uses the remaining time,
+and confirmation fails when that time expires.
+
+If the provider disconnects, Fleet withdraws the observation. A
+settlement-only startup can still drain the original ledger with admission
+closed when the provider is absent. Drain Fleet and any configured G474
+service before stopping the provider. Restart through the same entry
+point and wait for alignment again. Both IIO buffers remain enabled
+after the provider exits. Before an upgrade stops the old services, it
+checks that the two devices, ranges, sample rates, and trigger frequency
+match between installations. Different settings prevent the upgrade.
 
 Each Walk mode supplies its own tracking budgets, joint mapping, velocity
 limits, inference threads, observation age and span, and submission budget.
@@ -380,14 +414,19 @@ posture bindings. They cannot be installed as velocity Walk policies. See the
 [motion function matrix](simulation.md#m32-motion-functions) for the current
 inputs and qualification boundaries.
 
-Board Control 校验 Unix 对端 UID。供方按 `onboard-body-attitude-v2` 发送小端
-`u32` 长度和最多 512 字节的 UTF-8 JSON。有效帧包含 `version: 2`、`boot_id`、
-`time_namespace`、非零 `source_generation`、`first_observed_ns`、`last_observed_ns`、
-`orientation_wxyz`、`angular_velocity_rad_per_s` 和 `projected_gravity`。
-采样时间是本机同一 boot、同一时间命名空间下的 `CLOCK_MONOTONIC` 转换区间，角速度
-和投影重力使用配置的机身坐标。供方负责时间对齐和姿态估计，Fleet 使用时间区间与两组向量。
-`null` 或断连立即撤回观测，排空 Control 后通过原受管启动入口重新连接。
-输入 I/O 在控制周期之外执行。隔离软件回放也按同一 v2 契约提供观测。
+Board Control verifies the Unix peer UID. The `onboard-body-attitude-v2`
+provider sends a little-endian `u32` length followed by at most 512 bytes of
+UTF-8 JSON. Valid frames contain `version: 2`, `boot_id`, `time_namespace`,
+a nonzero `source_generation`, `first_observed_ns`, `last_observed_ns`,
+`orientation_wxyz`, `angular_velocity_rad_per_s`, and `projected_gravity`.
+The timestamps describe the `CLOCK_MONOTONIC` conversion interval in the
+same boot and time namespace. Angular velocity and projected gravity use
+the configured body frame. The provider aligns samples and estimates
+attitude. Fleet consumes the time interval and the two vectors.
+`null` or a disconnect withdraws the observation immediately. Drain
+Control and reconnect through the managed startup entry point. Input I/O
+runs outside the control period. Isolated software replay uses the same
+v2 observation contract.
 
 #### Teaching playback
 
