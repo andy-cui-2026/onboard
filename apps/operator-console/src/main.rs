@@ -129,19 +129,7 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        Invocation::Qualification => {
-            let mut report = serde_json::json!({});
-            if let Some(config) = configuration.realtime_turns {
-                report["realtime_relay"] = serde_json::json!({
-                    "socket_path": config.relay,
-                    "uid": config.relay_uid,
-                    "protocol": onboard_realtime_wire::VERSION,
-                });
-            }
-            println!("{report}");
-            return Ok(());
-        }
-        Invocation::Serve => {}
+        Invocation::Qualification | Invocation::Serve => {}
     }
     let args::Configuration {
         listen,
@@ -166,10 +154,22 @@ fn main() -> Result<()> {
         robot_pose_socket,
         recorder,
     } = configuration;
-    let turns = realtime_turns.map(realtime::Turns::open).transpose()?;
     let model = model
-        .map(|path| model::Model::open(path, robot_pose_socket))
+        .map(|path| model::Model::open(path, robot_pose_socket).map(Arc::new))
         .transpose()?;
+    if matches!(invocation, Invocation::Qualification) {
+        let mut report = serde_json::json!({});
+        if let Some(config) = realtime_turns {
+            report["realtime_relay"] = serde_json::json!({
+                "socket_path": config.relay,
+                "uid": config.relay_uid,
+                "protocol": onboard_realtime_wire::VERSION,
+            });
+        }
+        println!("{report}");
+        return Ok(());
+    }
+    let turns = realtime_turns.map(realtime::Turns::open).transpose()?;
     let simulation = robot_pose_socket.is_some();
     let camera_source = camera.as_ref().map(|input| (input.stream, input.sensor));
     let model_panel = model.is_some();
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
             origin.clone(),
             instance.clone(),
             camera.map(|input| input.config),
-            model,
+            model.clone(),
             timeout,
         )?
     } else {
@@ -321,6 +321,7 @@ fn main() -> Result<()> {
     ).expect("Console browser policy")];
     let task = TaskHttp {
         endpoint: task_endpoint,
+        simulation_model: model.as_deref().filter(|_| simulation && managed_motion),
         request: Mutex::new(()),
         withdrawal,
         handback: Mutex::new(()),
@@ -379,9 +380,11 @@ fn main() -> Result<()> {
             .map(unconfigured_sensor)
             .collect::<String>()
     };
+    let board_runtime =
+        !simulation && (model_panel || sensor_sources_configured || control.is_some());
     let backend = if simulation {
         "MuJoCo simulation"
-    } else if model_panel || sensor_sources_configured || control.is_some() {
+    } else if board_runtime {
         "Board runtime"
     } else {
         "Target"
@@ -403,6 +406,8 @@ fn main() -> Result<()> {
     };
     let page = include_str!("../web/index.html")
         .replace("<!-- backend -->", backend)
+        .replace("<!-- robot-target-hidden -->", if board_runtime { "" } else { "hidden" })
+        .replace("<!-- robot-target-disabled -->", if board_runtime { "" } else { "disabled" })
         .replace("<!-- task-configured -->", if task_endpoint.is_some() { "true" } else { "false" })
         .replace("<!-- console-instance -->", &instance)
         .replace(

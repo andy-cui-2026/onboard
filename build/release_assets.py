@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
@@ -39,8 +38,9 @@ NATIVE_EVIDENCE = ('readback.json',
                    *(f'replays/{run}/readback.json' for run in (*STARTS, *REJECTIONS)),
                    *(f'replays/{run}/browser/action-preflight.json' for run in STARTS))
 ONBOARD_REPOSITORY = 'mimicverse/onboard'
+LINUX_SIMULATION_TARGET = 'linux-x86_64'
 SKILL_REPOSITORY = 'mimicverse/onboard-skill-execution'
-HWI_REPOSITORY = 'mimicverse/onboard-hardware-interface'
+HARDWARE_SDK = 'onboard-hardware-sdk'
 HWI_ATTITUDE_WIRE = 'onboard-body-attitude-v2'
 HWI_ATTITUDE = 'onboard-attitude-provider'
 HWI_PROVIDERS = {
@@ -66,6 +66,15 @@ def digest(data):
 
 def encoded(value):
     return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
+
+
+def linux_release_names(version):
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+                        r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', version):
+        raise ValueError('Invalid release version; use a version such as 1.2.3 without the v prefix')
+    tag = f'v{version}'
+    return {'release_version': version, 'tag': tag, 'title': f'Onboard {tag}',
+            'platform': LINUX_SIMULATION_TARGET, 'archive': f'onboard-{tag}-{LINUX_SIMULATION_TARGET}.tar.gz'}
 
 
 def neutral_root(data, tag, attribute):
@@ -180,15 +189,65 @@ def project(args):
         transforms.append({'path': path, 'root': tag, 'attribute': attribute,
                            'input_sha256': source_members[path]['sha256'], 'output_sha256': digest(data)})
         normalized[path] = data
-    records = [{'path': path, 'bytes': len(data), 'sha256': digest(data)} for path, data in normalized.items()]
+    source_record = identity | {'ref': reference, 'purpose': source_manifest['purpose'],
+                                'manifest_sha256': digest(source_bytes)}
+    require(description_identity(source, reference) == identity, 'Description source changed during projection')
+    return write_projection(output, normalized, source_record, transforms)
 
-    manifest = {'schema': SCHEMA, 'purpose': 'runtime_geometry',
-                'source': identity | {'repository': 'mimicverse/description', 'ref': reference,
-                                      'purpose': source_manifest['purpose'],
-                                      'manifest_sha256': digest(source_bytes)},
+
+def project_model_packages(args):
+    """Reconstruct Linux runtime geometry from the two independently distributed model archives."""
+    packages = {'urdf': args.urdf_sha256, 'mjcf': args.mjcf_sha256}
+    geometry = {}
+    transforms = []
+    revisions = set()
+    for xml_path, (tag, identity_attr) in XML_ROOTS.items():
+        kind, filename = xml_path.split('/')
+        archive_bytes = read_approved(getattr(args, kind), packages[kind], f'{kind.upper()} archive')
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode='r:gz') as archive:
+            check_archive(archive)
+            roots = {PurePosixPath(m.name).parts[0] for m in archive.getmembers()}
+            require(len(roots) == 1, f'Expected one root directory in the {kind.upper()} archive')
+            prefix = roots.pop() + '/'
+            notice = member(archive, prefix + 'NOTICE.txt').splitlines()
+            require(notice and sum(line.lstrip().startswith(b'Revision:') for line in notice) == 1
+                    and re.fullmatch(rb'Revision: [0-9a-f]{40}', notice[-1]),
+                    f'Expected one final full Revision in {kind.upper()} NOTICE.txt')
+            revisions.add(notice[-1])
+
+            xml = member(archive, prefix + filename)
+            root = ET.fromstring(neutral_root(xml, tag, identity_attr))
+            attr = 'filename' if kind == 'urdf' else 'file'
+            mesh_paths = set()
+            for mesh in root.iter('mesh'):
+                if attr not in mesh.attrib:
+                    continue
+                name = mesh.attrib[attr]
+                runtime_path = name
+                if name.startswith('meshes/collision/'):
+                    runtime_path = 'mjcf/' + name.removeprefix('meshes/')
+                require(name.startswith('meshes/') and MESH_PATH.fullmatch(runtime_path),
+                        f'Unsupported standalone model mesh path: {name}')
+                if name not in mesh_paths:
+                    data = member(archive, prefix + name)
+                    require(geometry.setdefault(runtime_path, data) == data,
+                            f'Model archives disagree on shared mesh: {runtime_path}')
+                    mesh_paths.add(name)
+                mesh.set(attr, posixpath.relpath(runtime_path, kind))
+            geometry[xml_path] = ET.tostring(root, encoding='utf-8', xml_declaration=True) + b'\n'
+            transforms.append({'path': xml_path, 'root': tag, 'attribute': identity_attr,
+                               'input_sha256': digest(xml), 'output_sha256': digest(geometry[xml_path])})
+
+    require(len(revisions) == 1, 'Model archives have different revisions')
+    require(runtime_geometry(geometry) == geometry.keys(), 'Projected mesh inventory differs from the XML references')
+    return write_projection(args.output, geometry, {'packages': packages}, transforms)
+
+
+def write_projection(output, normalized, source, transforms):
+    records = [{'path': path, 'bytes': len(data), 'sha256': digest(data)} for path, data in normalized.items()]
+    manifest = {'schema': SCHEMA, 'purpose': 'runtime_geometry', 'source': source,
                 'transform': {'schema': SCHEMA, 'xml_roots': sorted(transforms, key=lambda row: row['path'])},
                 'files': sorted(records, key=lambda row: row['path'])}
-    require(description_identity(source, reference) == identity, 'Description source changed during projection')
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix='project-description-', dir=output.parent) as temporary:
@@ -217,6 +276,29 @@ def source_identity(commit, tree):
     require(all(hex_digest(value, 40) for value in (commit, tree)),
             'Expected an exact Git commit and tree')
     return {'commit': commit, 'tree': tree}
+
+
+def is_git_projection_source(source):
+    return (isinstance(source, dict) and 'packages' not in source
+            and all(hex_digest(source.get(key), 40) for key in ('commit', 'tree'))
+            and ('repository' not in source
+                 or isinstance(source['repository'], str) and bool(source['repository'].strip())))
+
+
+def scene_matches_description(description, source, manifest_sha256):
+    if (not isinstance(source, dict) or not isinstance(description, dict)
+            or description.get('manifest_sha256') != manifest_sha256):
+        return False
+    if 'packages' in source:
+        pins = source['packages']
+        return (set(source) == {'packages'} and isinstance(pins, dict)
+                and set(pins) == {'urdf', 'mjcf'} and all(hex_digest(pin, 64) for pin in pins.values())
+                and set(description) == {'manifest_sha256', 'packages'} and description['packages'] == pins)
+    if not is_git_projection_source(source) or 'packages' in description:
+        return False
+    return (all(description.get(key) == source[key] for key in ('commit', 'tree'))
+            and ('repository' in description) == ('repository' in source)
+            and description.get('repository') == source.get('repository'))
 
 
 def relative_path(name):
@@ -385,9 +467,17 @@ def validate_build(record, executable, target):
     require(isinstance(record, dict) and hex_digest(record.get('sha256'), 64), 'Invalid artifact build SHA-256')
     repository = record.get('repository')
     commit = record.get('source_commit')
-    require((repository is None and commit is None and not executable)
-            or (isinstance(repository, str) and bool(repository.strip()) and hex_digest(commit, 40)),
-            'Invalid artifact build source')
+    hardware_release = record.get('hardware_release_sha256')
+    require(record.get('cargo_package') is None, 'An SDK archive cannot be a runtime artifact')
+    if hardware_release is not None:
+        require(target == 'linux-aarch64' and executable and repository is None and commit is None
+                and record.get('source_tree') is None and record.get('policy_asset') is None
+                and record.get('role') is None and hex_digest(hardware_release, 64),
+                'Invalid Hardware Interface executable source')
+    else:
+        require((repository is None and commit is None and not executable)
+                or (isinstance(repository, str) and bool(repository.strip()) and hex_digest(commit, 40)),
+                'Invalid artifact build source')
     if 'source_tree' in record or target == 'linux-x86_64':
         require(hex_digest(record.get('source_tree'), 40), 'Invalid artifact source tree')
     if target == 'linux-aarch64':
@@ -518,7 +608,8 @@ def verify_board_build_records(manifest, records_bytes, expected):
             and records['schema_version'] == 2 and isinstance(records['records'], list),
             'Invalid approved Board build records')
     # The Rust Build serialization omits None for these fields.
-    optional = {'repository', 'source_commit', 'source_tree', 'role', 'policy_asset'}
+    optional = {'repository', 'source_commit', 'source_tree', 'role', 'policy_asset',
+                'cargo_package', 'hardware_release_sha256'}
     approved = {}
     for record in records['records']:
         require(isinstance(record, dict) and hex_digest(record.get('sha256'), 64)
@@ -541,42 +632,55 @@ def verify_hwi_providers(by_id, release, profile, supplier, manifest_sha):
         build = item['build']
         wire = build['contract_version']
         if not (name == HWI_ATTITUDE or wire in HWI_PROVIDERS or item.get('config_version') in configs
-                or (build.get('repository') == HWI_REPOSITORY and item['executable'])):
+                or build.get('hardware_release_sha256') is not None):
             continue
         require(supplier is not None, 'Board HWI providers require the pinned HWI release manifest')
         require(name not in BOARD_ROLES and wire in HWI_PROVIDERS and item['executable']
                 and (name == HWI_ATTITUDE) == (wire == HWI_ATTITUDE_WIRE)
-                and item.get('config_entry') is None and build['repository'] == HWI_REPOSITORY,
+                and item.get('config_entry') is None and build.get('hardware_release_sha256') == manifest_sha,
                 f'Invalid HWI executable: {name}')
         config, asset = HWI_PROVIDERS[wire]
         # The approved Board record already binds provider build evidence. The
         # HWI release manifest independently binds the published asset bytes.
-        require(item.get('config_version') == config and build['source_commit'] == supplier['source_commit']
-                and build.get('source_tree', supplier['source_tree']) == supplier['source_tree']
-                and build['version'] == supplier['backend_version']
+        require(item.get('config_version') == config and build['version'] == supplier['backend_version']
                 and build['sha256'] == supplier['artifacts'][asset], f'HWI executable differs from its release: {name}')
         providers.add(name)
     require({instance['artifact'] for instance in profile.get('media', {}).values()} <= providers - {HWI_ATTITUDE},
             'Board Profile selects an unverified media executable')
     if supplier is not None:
         require(providers, 'HWI release manifest has no selected Board HWI executable')
-        sdk = f'onboard-hardware-sdk-{supplier["sdk_version"]}.crate'
+        sdk = f'{HARDWARE_SDK}-{supplier["sdk_version"]}.crate'
         sdk_sha = supplier['artifacts'][sdk]
-        builds = [entry['build'] for entry in release['sdks']['hardware_interface'] if entry['asset'] == sdk]
-        require(len(builds) == 1 and builds[0]['repository'] == HWI_REPOSITORY
-                and builds[0]['source_commit'] == supplier['source_commit']
-                and builds[0]['sha256'] == sdk_sha and builds[0]['evidence_sha256'] == manifest_sha,
+        selected = hardware_sdk(release['sdks'])
+        require(selected['asset'] == sdk and selected['build']['sha256'] == sdk_sha,
                 'Board hardware SDK differs from the HWI release')
         for name in providers:
             require(by_id[name]['build']['sdk_inputs'] == [sdk_sha], f'HWI provider SDK differs: {name}')
     return providers
 
 
+def hardware_sdk(sdks):
+    entries = sdks['hardware_interface']
+    require(len(entries) == 1, 'Board Control requires one hardware_interface SDK pin')
+    entry, = entries
+    build = entry['build']
+    require(build.get('cargo_package') == HARDWARE_SDK
+            and isinstance(build.get('version'), str) and bool(build['version'].strip())
+            and entry['asset'] == f'{HARDWARE_SDK}-{build["version"]}.crate'
+            and all(build.get(key) is None for key in
+                    ('repository', 'source_commit', 'source_tree', 'hardware_release_sha256',
+                     'role', 'platform', 'policy_asset'))
+            and hex_digest(build.get('sha256'), 64)
+            and hex_digest(build.get('evidence_sha256'), 64) and build.get('sdk_inputs') == [],
+            'Invalid approved Board Hardware Interface SDK archive')
+    return entry
+
+
 def verify_control_sdk_inputs(board_artifacts, selected_sdks, skill_handoff):
-    expected_control_inputs = []
-    for layer in ('hardware_interface', 'robot_control'):
-        require(len(selected_sdks[layer]) == 1, f'Board Control requires one {layer} SDK pin')
-        expected_control_inputs.append(selected_sdks[layer][0]['build']['sha256'])
+    hardware = hardware_sdk(selected_sdks)
+    require(len(selected_sdks['robot_control']) == 1, 'Board Control requires one robot_control SDK pin')
+    control = selected_sdks['robot_control'][0]
+    expected_control_inputs = [hardware['build']['sha256'], control['build']['sha256']]
     skill_inputs = [skill_handoff['archives'][name]['sha256'] for name in ('task_api', 'skill_sdk')]
     require(sorted(pin['build']['sha256'] for pin in selected_sdks['skill_execution']) == sorted(skill_inputs),
             'Skill SDK and Task API differ from the selected Board pins')
@@ -586,7 +690,6 @@ def verify_control_sdk_inputs(board_artifacts, selected_sdks, skill_handoff):
         if role in board_artifacts:
             require(sorted(board_artifacts[role]['sdk_inputs']) == sorted(expected),
                     f'Board Control SDK inputs differ: {role}')
-    control = selected_sdks['robot_control'][0]
     runtime_input = skill_handoff['robot_control']['sdk']
     require(PurePosixPath(runtime_input['path']).name == control['asset']
             and all(runtime_input[key] == control['build'][key] for key in ('source_commit', 'sha256'))
@@ -632,7 +735,7 @@ def verify_targets(board, native, manifest, profile, projection_bytes, geometry,
     native_manifest_bytes = member(native, prefix + 'release.json')
     native_manifest = json_object(native_manifest_bytes)
     require(type(native_manifest['schema_version']) is int and native_manifest['schema_version'] == 1
-            and native_manifest['target'] == 'linux-x86_64'
+            and native_manifest['target'] == LINUX_SIMULATION_TARGET
             and native_manifest['onboard'] == {'source_commit': identity['commit'], 'source_tree': identity['tree']},
             'Native archive platform or Onboard provenance differs')
     by_id, board_members = board_inventory(manifest['release']['board_runtime']['artifacts'])
@@ -666,8 +769,7 @@ def verify_targets(board, native, manifest, profile, projection_bytes, geometry,
                 f'Active Native {key.upper()} differs from the shared Description projection')
     projection = json_object(projection_bytes)
     description = scene['source']['description']
-    require(description['commit'] == projection['source']['commit']
-            and description['manifest_sha256'] == digest(projection_bytes),
+    require(scene_matches_description(description, projection['source'], digest(projection_bytes)),
             'Native scene provenance differs from the Description projection')
     require(all(board_members[path]['build']['source_commit'] == projection['source']['commit'] for path in geometry),
             'Board geometry provenance differs from the Description projection')
@@ -750,6 +852,9 @@ def read_description_projection(directory, expected):
 def seal(args):
     identity = source_identity(*checkout_identity())
     projection_bytes, geometry = read_description_projection(args.description, args.description_sha256)
+    projection = json_object(projection_bytes)
+    require(is_git_projection_source(projection['source']),
+            'Board and Native sealing requires a Description Git projection with a fixed commit and tree')
     board_manifest = confined_file(args.board, 'release.json')
     board_archive = confined_file(args.board, 'board-runtime.tar')
     board_manifest_bytes = board_manifest.read_bytes()
@@ -763,6 +868,7 @@ def seal(args):
             'Expected the software-only Board release schema')
     require(all(isinstance(release[key], str) and bool(release[key].strip()) for key in ('release_version', 'robot')),
             'Invalid Board release identity')
+    names = linux_release_names(release['release_version'])
     require(manifest['archive_sha256'] == board_digest, 'Board archive SHA-256 differs')
     board_records = confined_file(args.build_records.parent, args.build_records.name).read_bytes()
     verify_board_build_records(manifest, board_records, args.build_records_sha256)
@@ -775,14 +881,11 @@ def seal(args):
     if args.hwi_manifest:
         data = read_approved(args.hwi_manifest, args.hwi_manifest_sha256, 'HWI release manifest')
         hwi = json_object(data)
-        fixed['hardware-interface/manifest.json'] = data
-        source_identity(hwi['source_commit'], hwi['source_tree'])
-        inputs = Path(__file__).resolve().parent / 'inputs'
-        pin = tomllib.loads((inputs / 'hardware-interface.toml').read_text())['source_commit']
-        sdk = f'onboard-hardware-sdk-{hwi["sdk_version"]}.crate'
-        require(hwi['status'] == 'released' and hwi['source_commit'] == pin
-                and hwi['artifacts'][sdk] == sha256_file(confined_file(inputs, sdk)),
-                'HWI release differs from the selected Onboard hardware input')
+        require(hwi['status'] == 'released'
+                and all(isinstance(hwi[key], str) and bool(re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', hwi[key]))
+                        for key in ('backend_version', 'sdk_version'))
+                and hwi['release']['tag'] == f'v{hwi["backend_version"]}',
+                'Expected a published Hardware Interface release with exact backend and SDK versions')
     profile = load(args.evidence, 'board/profile.json')
     with tarfile.open(board_archive, 'r:') as board, tarfile.open(native_archive, 'r:gz') as native:
         for package in (board, native):
@@ -791,6 +894,8 @@ def seal(args):
             board, native, manifest, profile, projection_bytes, geometry, identity, json_object(skill_bytes),
             materials_bytes=materials, materials_sha=args.simulation_materials_sha256,
             hwi=hwi, hwi_sha=args.hwi_manifest_sha256)
+        if 'release_names' in native_manifest:
+            require(native_manifest['release_names'] == names, 'Native and Board release names differ')
     preview = {path: pin for path, pin in geometry.items()
                if path == 'urdf/robot.urdf' or path.startswith('meshes/visual/')}
     require(load(args.evidence, 'board/chrome.json')['observed'] == preview,
@@ -805,14 +910,15 @@ def seal(args):
         stage = Path(temporary) / 'release'
         stage.mkdir()
         board_file = stage / 'board-runtime.tar'
-        native_file = stage / 'mujoco-runtime.tar.gz'
+        native_file = stage / names['archive']
         shutil.copyfile(board_archive, board_file)
         shutil.copyfile(native_archive, native_file)
         require(sha256_file(board_file) == board_digest and sha256_file(native_file) == native_digest,
                 'A target archive changed during sealing')
         evidence = stage / 'release-evidence.tar'
         stage_evidence(evidence, args.evidence, fixed)
-        index = {'schema_version': 1, 'release_version': release['release_version'], 'scope': 'software-only',
+        index = {'schema_version': 1, 'release_version': release['release_version'], 'release_names': names,
+                 'scope': 'software-only',
                  'qualification': 'ColdValidation', 'provenance': {
                     'onboard': identity | {'release_tool_sha256': sha256_file(Path(__file__))},
                     'skill': skill | {'repository': SKILL_REPOSITORY, 'handoff_sha256': args.skill_handoff_sha256},
@@ -821,12 +927,12 @@ def seal(args):
                  'common_assets': {'description': geometry, 'models': models},
                  'targets': {'linux-aarch64': {'archive': file_record(board_file), 'manifest_sha256': board_manifest_sha,
                                               'build_records_sha256': args.build_records_sha256},
-                             'linux-x86_64': {'archive': file_record(native_file), 'scene': native_manifest['scene'],
+                             LINUX_SIMULATION_TARGET: {'archive': file_record(native_file), 'scene': native_manifest['scene'],
                                               'materials_sha256': args.simulation_materials_sha256}},
                  'evidence': file_record(evidence)}
         if hwi is not None:
-            index['provenance']['hardware_interface'] = source_identity(hwi['source_commit'], hwi['source_tree']) | {
-                'repository': HWI_REPOSITORY, 'manifest_sha256': args.hwi_manifest_sha256}
+            index['provenance']['hardware_interface'] = {
+                'release_tag': hwi['release']['tag'], 'manifest_sha256': args.hwi_manifest_sha256}
         (stage / 'release-manifest.json').write_bytes(encoded(index))
         (stage / 'SHA256SUMS').write_text(''.join(f'{sha256_file(path)}  {path.name}\n' for path in sorted(stage.iterdir())))
         publish_stage(stage, output, identity)
@@ -836,11 +942,18 @@ def seal(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    names = commands.add_parser('linux-release-name', help='Print the release title, tag, platform, and archive name as JSON')
+    names.add_argument('--release-version', required=True, help='Onboard release version without the v prefix')
     projection = commands.add_parser('project-description', help='Project the fixed Description runtime assets')
     for option in ('source', 'output'):
         projection.add_argument('--' + option, type=Path, required=True)
     for option in ('source-ref', 'manifest-sha256'):
         projection.add_argument('--' + option, required=True)
+    models = commands.add_parser('project-model-packages', help='Project standalone URDF and MJCF release archives')
+    for kind in ('urdf', 'mjcf'):
+        models.add_argument('--' + kind, type=Path, required=True)
+        models.add_argument('--' + kind + '-sha256', required=True)
+    models.add_argument('--output', type=Path, required=True)
     package = commands.add_parser('seal', help='Seal the verified Board and Native archives')
     for option in ('description', 'board', 'simulation', 'output', 'skill-handoff', 'build-records',
                    'simulation-materials'):
@@ -848,7 +961,7 @@ def main():
     package.add_argument('--evidence', type=Path, required=True,
                          help='Evidence directory with board/profile.json, install.json, inspect.json and readback.json, '
                               'plus native/readback.json')
-    package.add_argument('--description-sha256', required=True)
+    package.add_argument('--description-sha256', required=True, help='Approved SHA-256 of the runtime geometry manifest')
     package.add_argument('--skill-handoff-sha256', required=True)
     package.add_argument('--build-records-sha256', required=True, help='Approved digest used at Board assembly')
     package.add_argument('--simulation-materials-sha256', required=True, help='Approved digest used at simulation export')
@@ -856,7 +969,11 @@ def main():
     package.add_argument('--hwi-manifest-sha256', help='Expected SHA-256 of the published HWI manifest')
     args = parser.parse_args()
     try:
-        print(project(args) if args.command == 'project-description' else seal(args))
+        if args.command == 'linux-release-name':
+            print(encoded(linux_release_names(args.release_version)).decode(), end='')
+            return
+        run = {'project-description': project, 'project-model-packages': project_model_packages, 'seal': seal}
+        print(run[args.command](args))
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError,
             tarfile.TarError, expat.ExpatError, ET.ParseError) as error:
         parser.exit(1, f'Onboard release: {error}\n')

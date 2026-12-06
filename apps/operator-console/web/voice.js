@@ -172,7 +172,7 @@ if (element("voice-open")) {
 
   function monitorUnavailable() {
     stopMonitor();
-    monitorStatus.textContent = "This browser could not play the audio.";
+    monitorStatus.textContent = "Audio playback is unavailable. Check your output device or read the Assistant reply.";
     monitorStatus.hidden = false;
   }
 
@@ -361,15 +361,19 @@ if (element("voice-open")) {
 
   const enable = async () => {
     if (enabled) return;
-    if (!window.isSecureContext || !navigator.mediaDevices) {
-      display("Use this console from a secure origin to start a microphone.");
+    if (!window.isSecureContext) {
+      display("Open the Web Console on localhost or over HTTPS to use the microphone.");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      display("Microphone access is unavailable in this browser. Try using another browser.");
       return;
     }
     clearTimeout(timer);
     enabled = true;
     const marker = ++generation;
     voice.setAttribute("aria-pressed", "true");
-    display("Connecting microphone…");
+    display("Allow microphone access in your browser…");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
       if (marker !== generation) {
@@ -377,6 +381,10 @@ if (element("voice-open")) {
         return;
       }
       microphone = stream;
+      stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+        if (marker === generation) off("The microphone disconnected. Reconnect it and select Voice again.");
+      }, { once: true });
+      display("Connecting microphone…");
       capture = new AudioContext({ sampleRate: 16000 });
       if (capture.sampleRate !== 16000) throw Error("Microphone cannot provide 16 kHz audio.");
       await capture.audioWorklet.addModule("/voice-capture.js");
@@ -407,7 +415,11 @@ if (element("voice-open")) {
       await capture.resume();
       if (marker === generation) await nextTurn(marker);
     } catch (error) {
-      if (marker === generation) off(error.message || "Could not start the microphone.");
+      if (marker === generation) {
+        off(error.name === "NotAllowedError"
+          ? "Microphone access was denied. Allow microphone access in your browser and select Voice again."
+          : "Could not start the microphone. Check your audio input and select Voice again.");
+      }
     }
   };
 

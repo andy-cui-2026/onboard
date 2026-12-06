@@ -6,7 +6,7 @@ mod process;
 mod qualification;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -631,10 +631,8 @@ fn build_archive(
         header.set_uid(0);
         header.set_gid(0);
         header.set_mtime(0);
-        header.set_path(artifact.path())?;
-        header.set_cksum();
         let mut content = Hashed::new(checked_payload(&mut source, artifact)?);
-        tar.append(&header, &mut content)
+        tar.append_data(&mut header, artifact.path(), &mut content)
             .with_context(|| format!("archive {}", path.display()))?;
         ensure!(
             content.sha256() == artifact.build.sha256,
@@ -673,13 +671,34 @@ fn extract_members<R: Read>(
         .iter()
         .map(|artifact| (artifact.path().as_os_str().as_encoded_bytes(), artifact))
         .collect();
-    for entry in archive.entries()?.raw(true) {
-        let entry = entry?;
-        let name = entry.path_bytes();
-        let artifact = pending.remove(name.as_ref()).with_context(|| {
+    let max_name_size = pending.keys().map(|name| name.len()).max().unwrap_or(0) as u64 + 1;
+    let mut entries = archive.entries()?.raw(true);
+    while let Some(entry) = entries.next() {
+        let mut entry = entry?;
+        let mut long_name = Vec::new();
+        if entry.header().as_gnu().is_some() && entry.header().entry_type().is_gnu_longname() {
+            ensure!(
+                (2..=max_name_size).contains(&entry.size()),
+                "invalid archive long name size"
+            );
+            entry.read_to_end(&mut long_name)?;
+            entry = entries
+                .next()
+                .context("archive long name lacks a member")??;
+        }
+        let header_name;
+        let name = if long_name.is_empty() {
+            header_name = entry.path_bytes();
+            header_name.as_ref()
+        } else {
+            CStr::from_bytes_with_nul(&long_name)
+                .context("invalid archive long name")?
+                .to_bytes()
+        };
+        let artifact = pending.remove(name).with_context(|| {
             format!(
                 "unexpected or duplicate archive member {:?}",
-                String::from_utf8_lossy(&name)
+                String::from_utf8_lossy(name)
             )
         })?;
         ensure!(

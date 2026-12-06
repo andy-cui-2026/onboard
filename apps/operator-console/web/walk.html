@@ -10,11 +10,13 @@ SPDX-License-Identifier: GPL-3.0-only
     <button id="walk-speed-zero" class="stop-primary" type="button" hidden disabled>Stop</button>
     <button id="walk-stop" class="secondary" type="button" hidden disabled>Cancel skill</button>
   </div>
-  <p id="walk-status" class="notice run-status" role="status" hidden></p>
+  <div role="status" aria-atomic="true">
+    <p id="walk-status" class="notice run-status" hidden></p>
+  </div>
   <section id="walk-speed" class="walk-speed" tabindex="0" aria-labelledby="walk-speed-title"
       aria-describedby="walk-speed-keys" hidden>
     <h3 id="walk-speed-title">Walk speed</h3>
-    <p id="walk-speed-keys">↑ ↓ Forward · ← → Turn · X Stop. Adjust speed to resume.</p>
+    <p id="walk-speed-keys">↑ ↓ Forward · ← → Turn · X Stop. Stop sets the commanded speed to zero. The skill stays active.</p>
     <label for="walk-speed-forward">Forward (m/s)</label>
     <input id="walk-speed-forward" type="range" step="any" disabled>
     <output for="walk-speed-forward"></output>
@@ -30,6 +32,7 @@ SPDX-License-Identifier: GPL-3.0-only
   <details class="panel-details">
     <summary>Run details</summary>
     <p id="walk-task-state" class="notice" hidden></p>
+    <p id="walk-task-reason" class="notice" hidden></p>
     <p id="walk-stage" class="notice" hidden></p>
     <p id="walk-handback" class="notice" hidden></p>
     <p id="walk-diagnostic" class="notice" hidden></p>
@@ -43,5 +46,6 @@ SPDX-License-Identifier: GPL-3.0-only
     <button id="walk-recover" class="secondary" type="button" disabled>Check original request</button>
     <ul id="walk-stage-history" aria-label="Original skill start receipts"></ul>
     <button id="walk-retry" class="secondary" type="button" hidden>Retry original request</button>
+    <ul id="walk-previous-cancellations" aria-label="Previous simulation cancellations" hidden></ul>
   </details>
 </section>

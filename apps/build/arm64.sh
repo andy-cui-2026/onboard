@@ -127,6 +127,7 @@ version, = (
 write(output / "build-records.json", {"schema_version": 2, "records": [{
     "repository": "mimicverse/onboard",
     "source_commit": commit,
+    "source_tree": tree,
     "version": version,
     "contract_version": version if product == "recorder" else contract[product],
     "sha256": binary,

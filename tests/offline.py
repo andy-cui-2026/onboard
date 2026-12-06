@@ -646,10 +646,14 @@ def verify_sdks(onboard, board_runner, work, board_onboard, source_commit):
         run(board_runner, "inspect", "--installation", invalid_installation, error=edge_error)
 
     for layer, index in (("hardware_interface", 0), ("robot_control", 1)):
-        other = work / "sdks" / layer.replace("_", "-") / "alternate-sdk.tar"
+        hardware = layer == "hardware_interface"
+        name = "onboard-hardware-sdk-0.1.1.crate" if hardware else "alternate-sdk.tar"
+        other = work / "sdks" / layer.replace("_", "-") / name
         other.write_text(f"Different SDK from {layer}\n")
         original = lock["sdks"][layer][0]["build"]
-        alternate = record_build(records, other, repository=records[original]["repository"])
+        source = {"cargo_package": "onboard-hardware-sdk", "repository": None, "source_commit": None} if hardware else {
+            "repository": records[original]["repository"]}
+        alternate = record_build(records, other, version="0.1.1", **source)
         changed = copy.deepcopy(lock)
         changed["sdks"][layer].append({"asset": other.name, "build": alternate})
         inputs = fleet_inputs.copy()
@@ -700,7 +704,7 @@ def verify_nested_payload(onboard, runner, work, board_onboard, source_commit):
     entry, model_a, model_b, _ = artifacts
     entry["path"] = "components/fixture/lib/run"
     model_a["path"] = "components/fixture/package.json"
-    model_b["path"] = "components/fixture/lib/model-b"
+    model_b["path"] = f"components/fixture/lib/model+b-{'x' * 101}.stl"
     records_path = work / "build-records.json"
     records = build_records(records_path)
     reader = work / "inputs/read-model"
@@ -738,6 +742,21 @@ def verify_nested_payload(onboard, runner, work, board_onboard, source_commit):
     assemble(onboard, work, work / "release", save(lock_path, lock))
     installer = [*runner[:-1], archive_installer(work)]
     verify_install(installer, work)
+    member = model_b["path"].encode()
+    archive = work / "release" / BOARD_ARCHIVE
+    original = archive.read_bytes()
+    assert original.count(member) == 1
+    wrong_archive = work / "wrong-long-name.tar"
+    wrong_archive.write_bytes(original.replace(member, member[:-1] + b"x"))
+    manifest = json.loads((work / "release/release.json").read_bytes())
+    manifest["archive_sha256"] = sha256(wrong_archive)
+    wrong_release = work / "wrong-long-name-release"
+    wrong_release.mkdir()
+    save(wrong_release / "release.json", manifest)
+    rejected = work / "wrong-long-name-installation"
+    run(installer, *install_args(work, rejected, archive=wrong_archive, release=wrong_release),
+        error="unexpected or duplicate archive member")
+    assert not rejected.exists()
     installed = work / "board-a"
     identity = json.loads(run(installer, "inspect", "--installation", installed))
     assert run(installer, "exec", "--installation", installed,
@@ -778,8 +797,8 @@ def verify_media_arguments(assembler, onboard, work, board_onboard, source_commi
     provider.write_bytes(board_onboard.read_bytes() + b"camera fixture")
     lock["board_runtime"]["artifacts"].append(artifact(
         records, provider, "linux-aarch64", executable=True, config_version="hwi-camera-config-v1",
-        repository="mimicverse/onboard-hardware-interface", source_commit="c" * 40,
-        contract_version="ONBCAM01",
+        repository=None, source_commit=None, hardware_release_sha256="c" * 64,
+        contract_version="ONBCAM01", sdk_inputs=[lock["sdks"]["hardware_interface"][0]["build"]],
     ))
     save_build_records(records_file, records)
     assemble(assembler, case, case / "release", save(case / "locked-inputs.json", lock))
@@ -805,8 +824,8 @@ def verify_attitude_contract(assembler, onboard, work, board_onboard, source_com
     hardware = lock["sdks"]["hardware_interface"][0]["build"]
     role = artifact(
         records, provider, "linux-aarch64", executable=True, config_version="hwi-attitude-config-v3",
-        repository="mimicverse/onboard-hardware-interface", contract_version="onboard-body-attitude-v2",
-        source_commit=records[hardware]["source_commit"], sdk_inputs=[hardware],
+        repository=None, source_commit=None, hardware_release_sha256="c" * 64,
+        contract_version="onboard-body-attitude-v2", sdk_inputs=[hardware],
     )
     lock["board_runtime"]["artifacts"].append(role)
     selected = save(case / "locked-inputs.json", lock)
@@ -843,20 +862,24 @@ def verify_attitude_contract(assembler, onboard, work, board_onboard, source_com
         error="body attitude provider requires Fleet Control")
     assert not destination.exists()
 
-    for key, value in (("contract_version", "ONBCAM01"), ("repository", "fixture/other"),
-                       ("platform", None)):
+    for key, value in (("contract_version", "ONBCAM01"), ("hardware_release_sha256", None), ("platform", None)):
         changed = copy.deepcopy(records)
         changed[role["build"]][key] = value
         assemble(assembler, case, case / "rejected", selected,
                  records=save_build_records(case / f"wrong-{key}.json", changed),
                  error="invalid HWI body attitude provider contract")
         assert not (case / "rejected").exists()
-    for key, value in (("sdk_inputs", []), ("source_commit", "0" * 40)):
+    for key, value, error in (
+        ("sdk_inputs", [], "Board Hardware Interface provider requires the selected Hardware Interface SDK"),
+        ("repository", "fixture/other", "expected exactly one approved build source"),
+        ("source_commit", "0" * 40, "expected exactly one approved build source"),
+        ("hardware_release_sha256", "invalid", "invalid Hardware Interface release SHA-256"),
+    ):
         changed = copy.deepcopy(records)
         changed[role["build"]][key] = value
         assemble(assembler, case, case / "rejected", selected,
                  records=save_build_records(case / f"mismatched-{key}.json", changed),
-                 error="Board attitude provider requires the selected Hardware Interface SDK")
+                 error=error)
         assert not (case / "rejected").exists()
 
 

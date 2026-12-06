@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Launch the local Onboard Console and its MuJoCo runtime."""
+"""Launch Onboard in MuJoCo and open its Web Console."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 import fcntl
 from hashlib import sha256
 import json
@@ -42,6 +43,8 @@ def write_json(path, value):
 
 
 def validate_skill_profile(skill):
+    if not isinstance(skill, dict):
+        raise ValueError("Invalid simulation Skill configuration")
     if {"bounded_simulation", "bounded_motion_window"} & skill.keys():
         raise ValueError("The Simulation Profile cannot supply a bounded motion authorization")
     if any("locomotion_session" in method for method in skill.get("task_methods", ())):
@@ -49,7 +52,11 @@ def validate_skill_profile(skill):
 
 
 def resolve_profile_paths(profile, directory):
-    validate_skill_profile(profile["skill"])
+    skill = profile.get("skill")
+    if skill is None and "operator_joint" not in profile:
+        raise ValueError("The simulation Profile requires a Skill configuration or single-motor control")
+    if skill is not None:
+        validate_skill_profile(skill)
 
     def resolve(value):
         path = Path(value)
@@ -66,11 +73,12 @@ def resolve_profile_paths(profile, directory):
     profile["payload"]["directory"] = resolve(profile["payload"]["directory"])
     for field in ("runtime_directory", "state_directory"):
         profile[field] = resolve(profile[field])
-    library = profile["skill"]["library"]
-    library["manifest"] = resolve(library["manifest"])
-    for entry in library["entries"]:
-        for field in ("artifact", "verification"):
-            entry[field] = resolve(entry[field])
+    if skill is not None:
+        library = skill["library"]
+        library["manifest"] = resolve(library["manifest"])
+        for entry in library["entries"]:
+            for field in ("artifact", "verification"):
+                entry[field] = resolve(entry[field])
     return profile
 
 
@@ -189,8 +197,22 @@ def project_joint_observations(profile, skill, control, paths, run_binding, uid,
     return result
 
 
-def project(profile, run, state, uid, observer_cpus=None, *, robot_preview=None):
-    control, skill = profile["control"], profile["skill"]
+def head_asset(profile):
+    operator = profile.get("operator_joint", {})
+    if not isinstance(operator, dict):
+        raise ValueError("Invalid simulation operator joint settings")
+    legacy = operator.get("head_axes")
+    selected = profile.get("head_axes", legacy)
+    if selected is not None and (not isinstance(selected, str) or not selected):
+        raise ValueError("Simulation head axes require a staged payload member")
+    if legacy is not None and selected != legacy:
+        raise ValueError("The single-motor head axes differ from the simulation head axes")
+    return selected
+
+
+def project(profile, run, state, uid, observer_cpus=None, *, robot_preview=None, enable_skill=True):
+    control = deepcopy(profile["control"])
+    skill = deepcopy(profile["skill"]) if enable_skill else None
     hardware = control["hardware"]
     hardware["observer_cpus"] = observer_cpus
     if {"scene", "head_axes"} & hardware.keys() or not isinstance(hardware["scenario"], dict):
@@ -231,34 +253,12 @@ def project(profile, run, state, uid, observer_cpus=None, *, robot_preview=None)
     # distinguish historical grants from grants belonging to the new world.
     run_binding = f"{profile_binding}/{uuid4()}"
     control["control"]["identity"] = run_binding
-    actions, bindings, motion_bindings = project_motion_actions(profile, skill, modes, run_binding)
-    control["control"]["sources"] = [profile["control_source"] | {
-        "uid": uid, "role": "skill_runtime",
-        "modes": sorted({binding["mode"] for binding in bindings.values()}),
-    }]
-    observations = project_joint_observations(profile, skill, control, paths, run_binding,
-                                              uid, hardware["joints"])
-    sources = {binding["source"] for binding in motion_bindings.values()}
-    if sources.intersection(observations):
-        raise ValueError("Motion and joint observations require distinct evidence source names")
-    motion = profile["motion"]
-    ground = motion.get("transition_ground_geom")
-    needs_ground = any(binding["kind"] == "transition" for binding in motion_bindings.values())
-    if needs_ground and (not isinstance(ground, str) or not ground.strip()):
-        raise ValueError("Transition evidence requires a scene ground plane geometry")
     scene_inputs = [scene_digest, initial_digest, hardware["scenario"]]
-    if "operator_joint" in profile:
-        operator = profile["operator_joint"]
-        if not isinstance(operator, dict) or "head_axes" not in operator:
-            raise ValueError("Joint control requires a staged head actuator configuration")
-        path = Path(operator["head_axes"])
+    if head := head_asset(profile):
+        path = Path(head)
         digest = profile["payload"]["sha256"][path.relative_to("payload").as_posix()]
         hardware["head_axes"] = {"path": path.as_posix(), "sha256": digest}
         scene_inputs.append({"head_axes_sha256": digest})
-    if needs_ground:
-        scene_inputs.append(ground)
-    calibration_digest = sha256(json.dumps(scene_inputs, sort_keys=True,
-                                           separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     if robot_preview is not None:
         scene, console_uid = robot_preview
         hardware["robot_pose"] = {
@@ -269,6 +269,42 @@ def project(profile, run, state, uid, observer_cpus=None, *, robot_preview=None)
         if "head_axes" in hardware:
             joints.extend(scene.simulation.get("gimbal_joints", ()))
         write_json(run / "robot-preview.json", scene.preview_manifest("payload/scene", run_binding, joints))
+    if skill is None:
+        binding = control["control"]
+        binding["modes"] = [modes[profile["operator_joint"]["mode"]]]
+        binding["sources"] = []
+        binding["device"].pop("policy_setup", None)
+        binding["device"]["locomotion_session"] = False
+        hardware.pop("motion", None)
+        hardware["scenario"].pop("mode_actuation", None)
+        return control, None, []
+
+    actions, bindings, motion_bindings = project_motion_actions(profile, skill, modes, run_binding)
+    if "head_axes" in hardware:
+        for motion in bindings.values():
+            mode = modes[motion["mode"]]
+            scope = {"joints": {"resources": motion["resources"]}}
+            if mode["scope"] not in ("fleet", scope):
+                raise ValueError("Simulation locomotion requires the frozen body joint order")
+            mode["scope"] = scope
+    control["control"]["sources"] = [profile["control_source"] | {
+        "uid": uid, "role": "skill_runtime",
+        "modes": sorted({binding["mode"] for binding in bindings.values()}),
+    }]
+    observations = project_joint_observations(profile, skill, control, paths, run_binding,
+                                             uid, hardware["joints"])
+    sources = {binding["source"] for binding in motion_bindings.values()}
+    if sources.intersection(observations):
+        raise ValueError("Motion and joint observations require distinct evidence source names")
+    motion = profile["motion"]
+    ground = motion.get("transition_ground_geom")
+    needs_ground = any(binding["kind"] == "transition" for binding in motion_bindings.values())
+    if needs_ground and (not isinstance(ground, str) or not ground.strip()):
+        raise ValueError("Transition evidence requires a scene ground plane geometry")
+    if needs_ground:
+        scene_inputs.append(ground)
+    calibration_digest = sha256(json.dumps(scene_inputs, sort_keys=True,
+                                           separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     basis = {
         key: motion[key] for key in ("machine", "reference_frame", "reference_point", "calibration_version")
     }
@@ -299,28 +335,8 @@ def project(profile, run, state, uid, observer_cpus=None, *, robot_preview=None)
     return control, skill, actions
 
 
-def project_operator_joint(settings, control, actions, run, uid):
+def project_head_joints(control, run):
     from simulation.mujoco.scene_assets import read_simulation_settings
-
-    if (not isinstance(settings, dict)
-            or settings.keys() != {"mode", "source", "idle_ms", "observation", "head_axes"}):
-        raise ValueError("Invalid simulation operator joint settings")
-    if uid is None:
-        raise ValueError("Joint control requires a separate Console service identity")
-    milliseconds(settings["idle_ms"])
-    binding = control["control"]
-    source, observation = settings["source"], settings["observation"]
-    if (not isinstance(source, dict) or source.keys() != {"identity", "generation"}
-            or not isinstance(source["identity"], str) or not source["identity"].strip()
-            or type(source["generation"]) is not int or source["generation"] <= 0
-            or any(item["uid"] == uid or item["identity"] == source["identity"]
-                   for item in binding["sources"])):
-        raise ValueError("Joint control requires an independent Console source")
-    if not isinstance(observation, dict) or observation.keys() != {"capacity", "check_period"}:
-        raise ValueError("Invalid Console joint observation settings")
-    mode = next((mode for mode in binding["modes"] if mode["name"] == settings["mode"]), None)
-    if mode is None or mode["scope"] != "joint" or mode.get("tracking") is not None:
-        raise ValueError("Joint control requires a configured single-joint Control mode")
 
     hardware = control["hardware"]
     head = hardware["head_axes"]
@@ -342,14 +358,28 @@ def project_operator_joint(settings, control, actions, run, uid):
         {"id": device_id, "name": name, "limits_rad": axes[axis]["range_rad"]}
         for device_id, name, axis in zip(available_ids, head_names, ("pitch", "yaw", "roll"), strict=True)
     )]
-    mode_names = {action["contract_id"] for action in actions}
-    resources = [axis["name"] for axis in joints]
-    for motion_mode in binding["modes"]:
-        if motion_mode["name"] in mode_names:
-            if motion_mode["scope"] != "fleet":
-                raise ValueError("Simulation locomotion requires the frozen body joint order")
-            motion_mode["scope"] = {"joints": {"resources": resources}}
+    return head_names
 
+
+def project_operator_joint(settings, control, uid, head_names):
+    if (not isinstance(settings, dict)
+            or settings.keys() - {"head_axes"} != {"mode", "source", "observation"}):
+        raise ValueError("Invalid simulation operator joint settings")
+    if uid is None or head_names is None:
+        raise ValueError("Joint control requires a separate Console service identity and staged head actuators")
+    binding = control["control"]
+    source, observation = settings["source"], settings["observation"]
+    if (not isinstance(source, dict) or source.keys() != {"identity", "generation"}
+            or not isinstance(source["identity"], str) or not source["identity"].strip()
+            or type(source["generation"]) is not int or source["generation"] <= 0
+            or any(item["uid"] == uid or item["identity"] == source["identity"]
+                   for item in binding["sources"])):
+        raise ValueError("Joint control requires an independent Console source")
+    if not isinstance(observation, dict) or observation.keys() != {"capacity", "check_period"}:
+        raise ValueError("Invalid Console joint observation settings")
+    mode = next((mode for mode in binding["modes"] if mode["name"] == settings["mode"]), None)
+    if mode is None or mode["scope"] != "joint" or mode.get("tracking") is not None:
+        raise ValueError("Joint control requires a configured single-joint Control mode")
     sockets = control["sockets"]
     observation_socket = Path(sockets["control"]).with_name("console-observation.sock")
     sockets["observations"].append(observation | {
@@ -359,7 +389,6 @@ def project_operator_joint(settings, control, actions, run, uid):
     binding["observation_readers"] = binding.get("observation_readers", 0) + 1
     pitch, yaw, roll = head_names
     return [
-        "--control-idle-ms", str(settings["idle_ms"]),
         "--control-scope", "joint", sockets["control"], binding["identity"], mode["name"],
         "--observation-socket", observation_socket,
         "--head-joints", yaw, pitch, roll,
@@ -429,7 +458,7 @@ def qualify_camera_provider(profile, control, run, console_origin, console_uid, 
         "schema_version": 1,
         "camera_config": str(run / camera["config"]),
         "scene": {"path": str(run / scene["path"]), "sha256": scene["sha256"]},
-        "gimbal_enabled": "operator_joint" in profile,
+        "gimbal_enabled": "head_axes" in control["hardware"],
         "world_binding": control["control"]["identity"],
         "console_origin": console_origin,
         "console_uid": console_uid,
@@ -727,15 +756,36 @@ def snapshot_environment(run, control_runtime=CHECKOUT):
     }
 
 
-def stage_payload(profile, run, *, stage_scene=None, description_manifest=None):
+SCENE_MEMBER = Path("scene/scene.json")
+
+
+def payload_members(profile):
+    pins = profile["payload"]["sha256"]
+    if Path(profile["scene"]) != Path("payload") / SCENE_MEMBER or SCENE_MEMBER.as_posix() not in pins:
+        raise ValueError("The simulation payload requires a locked scene manifest")
+    members = {}
+    for name, digest in pins.items():
+        path = Path(name)
+        if path.is_absolute() or not path.parts or ".." in path.parts:
+            raise ValueError(f"Invalid simulation payload member: {name}")
+        if path != SCENE_MEMBER and path.is_relative_to(SCENE_MEMBER.parent):
+            raise ValueError("Simulation scene members are declared by the scene manifest")
+        if path in members:
+            raise ValueError(f"Duplicate simulation payload member: {name}")
+        members[path] = digest
+    return members
+
+
+def stage_payload(profile, run, *, stage_scene=None, description_manifest=None, required=None):
     if stage_scene is None:
         from simulation.mujoco.scene_assets import stage_scene
 
     payload = profile["payload"]
-    inventory = payload["sha256"]
-    scene = Path(profile["scene"]).relative_to("payload")
-    if scene != Path("scene/scene.json") or scene.as_posix() not in inventory:
-        raise ValueError("The simulation payload requires a locked scene manifest")
+    inventory = payload_members(profile)
+    if required is not None:
+        if not required <= inventory.keys():
+            raise ValueError("The single-motor simulation requires locked scene, pose and device inputs")
+        inventory = {path: digest for path, digest in inventory.items() if path in required}
     source_input = Path(payload["directory"])
     try:
         source_identity = os.lstat(source_input)
@@ -745,36 +795,75 @@ def stage_payload(profile, run, *, stage_scene=None, description_manifest=None):
         raise ValueError("Simulation payload directory must be a real directory")
     source = source_input.resolve(strict=True)
     staged_scene = None
-    for name, expected in inventory.items():
-        path = Path(name)
-        if path.is_absolute() or not path.parts or ".." in path.parts:
-            raise ValueError(f"Invalid simulation payload member: {name}")
+    for path, expected in inventory.items():
         target = run / "payload" / path
-        if name == "description/manifest.json" and description_manifest is not None:
+        if path == Path("description/manifest.json") and description_manifest is not None:
             data = description_manifest
         else:
             installed = source / path
             try:
                 resolved = installed.resolve(strict=True)
             except OSError as error:
-                raise ValueError(f"Simulation payload member is unavailable: {name}") from error
+                raise ValueError(f"Simulation payload member is unavailable: {path}") from error
             if not resolved.is_relative_to(source):
-                raise ValueError(f"Simulation payload member resolves outside its source: {name}")
+                raise ValueError(f"Simulation payload member resolves outside its source: {path}")
             if installed.is_symlink() or installed.parent.is_symlink():
-                raise ValueError(f"Simulation payload member cannot be opened safely: {name}")
-            if path == scene:
+                raise ValueError(f"Simulation payload member cannot be opened safely: {path}")
+            if path == SCENE_MEMBER:
                 target.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 staged_scene = stage_scene(resolved, expected, target)
                 continue
-            if path.is_relative_to(scene.parent):
-                raise ValueError("Simulation scene members are declared by the scene manifest")
             data = resolved.read_bytes()
         if sha256(data).hexdigest() != expected:
-            raise ValueError(f"Simulation payload digest mismatch: {name}")
+            raise ValueError(f"Simulation payload digest mismatch: {path}")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with target.open("xb") as member:
             member.write(data)
     return staged_scene
+
+
+def prepare_launch(profile, run, state, control_uid, console_uid, observer_cpus, timeout, env, *, enable_skill):
+    required = None
+    if not enable_skill:
+        paths = [profile["scene"], profile["initial_pose"], head_asset(profile)]
+        if camera := camera_provider_settings(profile):
+            paths.append(camera["config"])
+        required = {Path(path).relative_to("payload") for path in paths if path is not None}
+    scene = stage_payload(profile, run) if required is None else stage_payload(profile, run, required=required)
+    reader = os.getuid() if console_uid is None else console_uid
+    control, skill, actions = project(
+        profile, run, state, control_uid, observer_cpus, robot_preview=(scene, reader), enable_skill=enable_skill,
+    )
+    head = project_head_joints(control, run) if "head_axes" in control["hardware"] else None
+    operator = profile.get("operator_joint")
+    operator_argv = project_operator_joint(operator, control, console_uid, head) if operator is not None else []
+    if skill is None:
+        control_path = write_json(run / "control.json", control)
+        return control, operator_argv, actions, control_path, None, None, None, {}
+
+    host = project_s2_host(profile, skill, run)
+    skill_binary = Path(profile["executables"]["skill"])
+    if not skill_binary.is_absolute():
+        raise ValueError("The Simulation Profile requires an absolute Skill executable path")
+    control_path, bounded = qualify_motion_evidence(profile, control, skill, actions, run, timeout, env)
+    skill_path = write_json(run / "skill.json", skill)
+    manual = {action["contract_id"]: action["method_version"] for action in actions
+              if action["command"]["kind"] in ("manual_walk", "manual_transition")}
+    report = {}
+    if host is not None or bounded or manual or profile.get("realtime") is not None:
+        report = qualify_managed_configuration(
+            run, timeout, [skill_binary], skill_path, "Skill Runtime",
+        )
+    if manual:
+        methods = (report.get("motion_qualification") or {}).get("task_methods", [])
+        approved = {method["contract_id"]: method["version"] for method in methods
+                    if method.get("manual_authorization_ms") is not None}
+        if approved != manual:
+            raise ValueError("Console manual actions differ from the qualified Skill methods")
+    if host is not None:
+        host_command, host_path, _ = host
+        qualify_s2_host(run, timeout, report, host_command, host_path)
+    return control, operator_argv, actions, control_path, skill_path, skill, host, report
 
 
 def project_s2_host(profile, skill, run):
@@ -875,7 +964,7 @@ def start_s2_host(runtime, resources, command, config, directory, identity):
 class Runtime:
     OPTIONAL_SERVICES = {"realtime-relay": "Realtime voice", "camera": "Simulation camera"}
 
-    def __init__(self, run, state, startup_timeout, shutdown_timeout):
+    def __init__(self, run, state, startup_timeout, shutdown_timeout, *, independent_operator=False):
         self.run = run
         self.state = state
         self.startup_timeout = startup_timeout
@@ -883,6 +972,9 @@ class Runtime:
         self.services = []
         self.stopping = False
         self.reported_optional_exits = set()
+        self.optional_services = self.OPTIONAL_SERVICES
+        if independent_operator:
+            self.optional_services = self.optional_services | {"skill": "Skill Runtime", "s2-host": "Skill S2 Host"}
 
     def start(self, name, argv, *, env=None, pipe=False, shutdown_timeout=None,
               identity=None):
@@ -895,9 +987,9 @@ class Runtime:
         self.services.append((name, process, shutdown_timeout or self.shutdown_timeout))
         return process
 
-    def stop(self):
+    def stop(self, *, start=0):
         failures = []
-        for name, process, timeout in reversed(self.services):
+        for name, process, timeout in reversed(self.services[start:]):
             live = process.poll() is None
             if live and name == "browser":
                 os.killpg(process.pid, signal.SIGTERM)
@@ -908,16 +1000,20 @@ class Runtime:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-                failures.append(f"{name} did not drain")
+                if name in self.optional_services:
+                    self.report_optional_exit(name, -signal.SIGKILL, detail=f"{name} did not drain")
+                else:
+                    failures.append(f"{name} did not drain")
             else:
                 expected = (0, -signal.SIGTERM) if name in {
                     "browser", "console", "realtime-relay",
                 } else (0,)
                 if result not in expected:
-                    if name in self.OPTIONAL_SERVICES:
+                    if name in self.optional_services:
                         self.report_optional_exit(name, result)
                     else:
                         failures.append(self.exit_message(name, result))
+        del self.services[start:]
         if failures:
             raise RuntimeError(", ".join(failures))
 
@@ -927,9 +1023,10 @@ class Runtime:
     def exit_message(self, name, status):
         return f"{name} exited with status {status}; see {self.state / (name + '.log')}"
 
-    def report_optional_exit(self, name, status):
+    def report_optional_exit(self, name, status, *, detail=None):
         if name not in self.reported_optional_exits:
-            print(f"{self.OPTIONAL_SERVICES[name]} unavailable: {self.exit_message(name, status)}",
+            detail = detail or self.exit_message(name, status)
+            print(f"{self.optional_services[name]} unavailable: {detail}",
                   file=sys.stderr, flush=True)
             self.reported_optional_exits.add(name)
 
@@ -951,7 +1048,7 @@ class Runtime:
             status = process.poll()
             if status is None:
                 continue
-            if not startup and name in self.OPTIONAL_SERVICES:
+            if not startup and name in self.optional_services:
                 self.report_optional_exit(name, status)
             elif not startup and name == "browser" and status == 0:
                 self.stopping = True
@@ -970,7 +1067,12 @@ class Runtime:
 def launch(profile):
     if profile["schema_version"] != 1:
         raise ValueError("Unsupported Simulation Profile version")
-    validate_skill_profile(profile["skill"])
+    independent_operator = "operator_joint" in profile
+    enable_skill = profile.get("skill") is not None
+    if enable_skill:
+        validate_skill_profile(profile["skill"])
+    elif not independent_operator:
+        raise ValueError("The simulation Profile requires a Skill configuration or single-motor control")
     executables = profile["executables"]
     console_address = address(profile["console"]["port"])
     console_origin = f"http://{console_address}/"
@@ -993,10 +1095,17 @@ def launch(profile):
     relay_identity = identities.get("relay")
     camera_identity = identities.get("camera")
     control_uid = os.getuid() if control_identity is None else control_identity["user"]
-    required_executables = ["control", "skill", "console"]
+    required_executables = ["control", "console"]
     if realtime is not None:
-        required_executables.append("realtime_relay")
-        credentials = realtime_credentials(realtime["credential_directory"], relay_identity["user"])
+        try:
+            if not Path(executables["realtime_relay"]).is_absolute():
+                raise ValueError("The simulation requires an absolute Realtime relay executable path")
+            credentials = realtime_credentials(realtime["credential_directory"], relay_identity["user"])
+        except (KeyError, OSError, ValueError) as error:
+            if not independent_operator:
+                raise
+            realtime = None
+            print(f"Realtime relay unavailable: {error}", file=sys.stderr, flush=True)
     if camera is not None:
         required_executables.append("camera_provider")
     if any(not Path(executables[name]).is_absolute() for name in required_executables):
@@ -1022,9 +1131,8 @@ def launch(profile):
             group = control_identity["group"]
             share(state, group, 0o710)
             share(run, group, 0o750)
-        for service in ("control", "skill"):
-            service_directory(state / service, control_identity, 0o700, exist_ok=True)
-            service_directory(run / service, control_identity, 0o750)
+        service_directory(state / "control", control_identity, 0o700, exist_ok=True)
+        service_directory(run / "control", control_identity, 0o750)
         if browser is not None:
             service_directory(run / "browser", browser_identity, 0o700)
         if realtime is not None:
@@ -1032,44 +1140,45 @@ def launch(profile):
             turn_state = state / "realtime"
             service_directory(relay_directory, relay_identity, 0o750)
             service_directory(turn_state, console_identity, 0o700, exist_ok=True)
-        staged_scene = stage_payload(profile, run)
+        observer_cpus = sorted(placement[2]) if placement is not None else None
+        prepare_args = (profile, run, state, control_uid, console_uid, observer_cpus, startup_timeout, env)
+        try:
+            if enable_skill:
+                service_directory(state / "skill", control_identity, 0o700, exist_ok=True)
+                service_directory(run / "skill", control_identity, 0o750)
+            prepared = prepare_launch(*prepare_args, enable_skill=enable_skill)
+        except (KeyError, OSError, RuntimeError, ValueError) as error:
+            if not independent_operator or not enable_skill:
+                raise
+            if (run / "payload").exists():
+                shutil.rmtree(run / "payload")
+            prepared = prepare_launch(*prepare_args, enable_skill=False)
+            print(f"Skill Runtime unavailable: {error}", file=sys.stderr, flush=True)
+        control, operator_argv, actions, control_path, skill_path, skill, host, skill_report = prepared
+        if skill_path is None:
+            realtime = None
+        elif realtime is not None:
+            apply_assistant_descriptions(actions, skill,
+                                         skill_report.get("motion_qualification") or {})
+
         if identities:
             for shared in (control_runtime, run / "payload"):
                 for directory, _, files in os.walk(shared):
                     share(directory, group, 0o750)
                     for name in files:
                         share(Path(directory) / name, group, 0o440)
-        observer_cpus = sorted(placement[2]) if placement is not None else None
-        pose_reader_uid = os.getuid() if console_uid is None else console_uid
-        control, skill, actions = project(
-            profile, run, state, control_uid, observer_cpus, robot_preview=(staged_scene, pose_reader_uid),
-        )
-        del staged_scene
-        operator_argv = []
-        if "operator_joint" in profile:
-            operator_argv = project_operator_joint(profile["operator_joint"], control, actions, run, console_uid)
-        host = project_s2_host(profile, skill, run)
-        control_path, bounded_motion = qualify_motion_evidence(
-            profile, control, skill, actions, run, startup_timeout, env,
-        )
-        skill_path = write_json(run / "skill.json", skill)
-        manual_actions = {action["contract_id"]: action["method_version"] for action in actions
-                          if action["command"]["kind"] in ("manual_walk", "manual_transition")}
-        if manual_actions and not operator_argv:
-            raise ValueError("Manual motion requires the installed Console Control scope and idle timeout")
-        if host is not None or bounded_motion or manual_actions or realtime is not None:
-            skill_report = qualify_managed_configuration(
-                run, startup_timeout, [executables["skill"]], skill_path, "Skill Runtime",
-            )
-        if manual_actions:
-            methods = (skill_report.get("motion_qualification") or {}).get("task_methods", [])
-            approved = {method["contract_id"]: method["version"] for method in methods
-                        if method.get("manual_authorization_ms") is not None}
-            if approved != manual_actions:
-                raise ValueError("Console manual actions differ from the qualified Skill methods")
-        if realtime is not None:
-            apply_assistant_descriptions(actions, skill, skill_report.get("motion_qualification") or {})
-        motion_path = write_json(run / "motion-actions.json", actions)
+        manual_actions = any(action["command"]["kind"] in ("manual_walk", "manual_transition") for action in actions)
+        console_control_argv = []
+        idle_ms = profile["console"].get("control_idle_ms")
+        if manual_actions or operator_argv:
+            if idle_ms is None:
+                raise ValueError("Console motion requires console.control_idle_ms")
+            milliseconds(idle_ms)
+            console_control_argv = ["--control-idle-ms", str(idle_ms), *operator_argv]
+        elif idle_ms is not None:
+            raise ValueError("Console control idle timeout requires a motion session or joint control")
+
+        motion_path = write_json(run / "motion-actions.json", actions) if skill_path is not None else None
         model_path = run / "robot-preview.json"
         pose_socket = run / "control" / "snapshots.sock"
         if camera is not None:
@@ -1078,14 +1187,18 @@ def launch(profile):
             )
             media_argv.extend(camera_argv)
         console_argv = [
-            executables["console"], console_address, skill["socket_path"], str(profile["console"]["io_timeout_ms"]),
-            "--http-workers", str(profile["console"]["workers"]),
-            *operator_argv,
-            "--motion-actions", motion_path,
-            "--robot-preview", model_path, "--robot-pose-socket", pose_socket,
-            *media_argv,
+            executables["console"], console_address,
         ]
-        configs = [control_path, skill_path]
+        if skill is not None:
+            console_argv.append(skill["socket_path"])
+        console_argv.extend([
+            str(profile["console"]["io_timeout_ms"]), "--http-workers", str(profile["console"]["workers"]),
+            *console_control_argv, "--robot-preview", model_path, "--robot-pose-socket", pose_socket, *media_argv,
+        ])
+        configs = [control_path]
+        if motion_path is not None:
+            console_argv.extend(["--motion-actions", motion_path])
+            configs.extend([skill_path, motion_path])
         if realtime is not None:
             relay_uid = relay_identity["user"]
             if str(console_uid) not in skill["principals"]:
@@ -1099,7 +1212,7 @@ def launch(profile):
                 "--realtime-turns", relay_socket, str(relay_uid), turn_state,
                 str(realtime["retained_turns"]), str(realtime["retention_ms"]),
             ])
-        if operator_argv or media_argv or realtime is not None:
+        if console_control_argv or media_argv or realtime is not None:
             binary, *arguments = console_argv
             console = json.loads(check_configuration(
                 [binary, "check-config", *arguments], run, startup_timeout, "Console configuration",
@@ -1109,8 +1222,6 @@ def launch(profile):
                              relay_uid, console_uid, relay_socket, console)
         if host is not None:
             host_command, host_path, host_directory = host
-            qualify_s2_host(run, startup_timeout, skill_report,
-                            host_command, host_path)
             configs.append(host_path)
             if control_identity:
                 os.chown(host_directory, control_uid, group)
@@ -1121,48 +1232,75 @@ def launch(profile):
             os.sched_setaffinity(0, service_cpus)
             resources.callback(os.sched_setaffinity, 0, allowed_cpus)
         if identities:
-            for config in (*configs, motion_path, model_path):
+            for config in (*configs, model_path):
                 share(config, group, 0o440)
-        runtime = Runtime(run, state, startup_timeout, shutdown_timeout)
-        notify = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
-        notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        skill_notify = run / "skill.ready"
-        notify.bind(str(skill_notify))
-        if identities:
-            share(skill_notify, group, 0o660)
+        runtime = Runtime(run, state, startup_timeout, shutdown_timeout, independent_operator=independent_operator)
+        # Services can send shutdown notifications until their processes exit.
+        notification_sockets = resources.enter_context(ExitStack())
         resources.enter_context(runtime.managed())
         for event in (signal.SIGINT, signal.SIGTERM):
             signal.signal(event, runtime.signal_stop)
         runtime.start("control", control_argv, env=env, identity=control_identity)
-        control_endpoints = [Path(control["sockets"]["skill"]), pose_socket]
+        control_endpoints = [pose_socket]
+        if skill_path is not None:
+            control_endpoints.append(Path(control["sockets"]["skill"]))
         if operator_argv:
             control_endpoints.append(Path(control["sockets"]["control"]))
             control_endpoints.extend(Path(source["path"]) for source in control["sockets"]["observations"]
                                      if source["uid"] == console_uid)
         runtime.wait(lambda: all(path.is_socket() for path in control_endpoints), "Control")
-        if host is not None:
-            start_s2_host(runtime, resources, host_command, host_path, host_directory, control_identity)
-        skill_process = runtime.start("skill", [
-            executables["skill"], "serve", "--config", skill_path,
-        ], env=os.environ | {
-            "NOTIFY_SOCKET": str(skill_notify),
-            "RUNTIME_DIRECTORY": str(run / "skill"),
-            "STATE_DIRECTORY": str(state / "skill"),
-        }, identity=control_identity)
-        runtime.wait(lambda: select.select([notify], [], [], 0)[0], "Skill Runtime")
-        service_ready(notify, skill_process, control_uid)
-        if realtime is not None:
-            runtime.start("realtime-relay", [
-                executables["realtime_relay"], "serve", "--config", relay_path,
-            ], env={"CREDENTIALS_DIRECTORY": str(credentials)}, identity=relay_identity)
-            runtime.wait(relay_socket.is_socket, "Realtime relay")
+
+        def start_skill_services():
+            if skill_path is None:
+                return
+            first_service = len(runtime.services)
+            try:
+                if host is not None:
+                    start_s2_host(runtime, notification_sockets, host_command, host_path, host_directory, control_identity)
+                notify = notification_sockets.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+                notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                skill_notify = run / "skill.ready"
+                notify.bind(str(skill_notify))
+                if identities:
+                    share(skill_notify, group, 0o660)
+                skill_process = runtime.start("skill", [
+                    executables["skill"], "serve", "--config", skill_path,
+                ], env=os.environ | {
+                    "NOTIFY_SOCKET": str(skill_notify),
+                    "RUNTIME_DIRECTORY": str(run / "skill"),
+                    "STATE_DIRECTORY": str(state / "skill"),
+                }, identity=control_identity)
+                runtime.wait(lambda: select.select([notify], [], [], 0)[0], "Skill Runtime")
+                service_ready(notify, skill_process, control_uid)
+            except (OSError, RuntimeError, ValueError) as error:
+                if not independent_operator:
+                    raise
+                print(f"Skill Runtime unavailable: {error}", file=sys.stderr, flush=True)
+                runtime.reported_optional_exits.add("skill")
+                runtime.stop(start=first_service)
+                return
+            if realtime is not None:
+                first_service = len(runtime.services)
+                try:
+                    runtime.start("realtime-relay", [
+                        executables["realtime_relay"], "serve", "--config", relay_path,
+                    ], env={"CREDENTIALS_DIRECTORY": str(credentials)}, identity=relay_identity)
+                    runtime.wait(relay_socket.is_socket, "Realtime relay")
+                except (OSError, RuntimeError) as error:
+                    if not independent_operator:
+                        raise
+                    print(f"Realtime relay unavailable: {error}", file=sys.stderr, flush=True)
+                    runtime.stop(start=first_service)
+
+        if not independent_operator:
+            start_skill_services()
         console = runtime.start("console", console_argv, pipe=True, identity=console_identity)
         runtime.wait(lambda: select.select([console.stdout], [], [], 0)[0], "Console")
         if console.stdout.readline().decode().strip() != console_origin:
             raise RuntimeError("Console did not report its configured loopback origin")
         if camera is not None:
             camera_notify_path = run / "camera.ready"
-            camera_notify = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            camera_notify = notification_sockets.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
             camera_notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             camera_notify.bind(str(camera_notify_path))
             share(camera_notify_path, camera_identity["group"], 0o660)
@@ -1181,8 +1319,10 @@ def launch(profile):
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
                 )}
             runtime.start("browser", [*browser_argv, console_origin], env=browser_env, identity=browser_identity)
-        print(f"Console origin: {console_origin}", flush=True)
+        print(f"Open Web Console at {console_origin}", flush=True)
         print("Onboard simulation ready", flush=True)
+        if independent_operator:
+            start_skill_services()
         while not runtime.stopping:
             sleep(.05)
             runtime.check()
@@ -1190,7 +1330,8 @@ def launch(profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True,
+                        help="Simulation profile JSON, such as profile.json in the extracted runtime")
     args = parser.parse_args()
     launch(load_profile(args.profile))
 

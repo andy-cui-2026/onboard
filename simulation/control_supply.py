@@ -24,6 +24,14 @@ def hex_digest(value, size):
     return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is not None
 
 
+def valid_archive(name, pin):
+    if not isinstance(pin, dict) or not hex_digest(pin.get("sha256"), 64):
+        return False
+    if name == "onboard-hardware-sdk":
+        return set(pin) == {"version", "sha256"} and isinstance(pin["version"], str) and bool(pin["version"].strip())
+    return hex_digest(pin.get("source_commit"), 40)
+
+
 def read_control_build(data, selected):
     if sha256(data).hexdigest() != selected.get("source_build_record_sha256"):
         raise ValueError("Simulation Control build record SHA-256 differs")
@@ -40,8 +48,7 @@ def read_control_build(data, selected):
         raise ValueError("Simulation Control does not match the selected supplier build identity")
     archives = build.get("archives")
     if (not isinstance(archives, dict) or "onboard-robot-control-sdk" not in archives
-            or any(not isinstance(pin, dict) or not hex_digest(pin.get("source_commit"), 40)
-                   or not hex_digest(pin.get("sha256"), 64) for pin in archives.values())):
+            or any(not valid_archive(name, pin) for name, pin in archives.items())):
         raise ValueError("Invalid simulation Control SDK archive inventory")
     python = build.get("python")
     if (not isinstance(python, dict) or "base_prefix" in python

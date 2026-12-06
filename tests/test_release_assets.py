@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 mimicverse.ai
 # SPDX-License-Identifier: GPL-3.0-only
 
+import gzip
 import io
 from pathlib import Path
 import subprocess
@@ -87,6 +88,48 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    def test_project_standalone_model_archives(self):
+        args = SimpleNamespace(urdf=self.root / 'urdf.tgz', mjcf=self.root / 'mjcf.tgz', output=self.root / 'geometry')
+        revision = b'1' * 40
+        visual = 'meshes/visual/body.stl'
+        collision = 'meshes/collision/foot.obj'
+        urdf = b'<robot name="model"><mesh filename="meshes/visual/body.stl"/></robot>'
+        mjcf = (b'<mujoco model="model"><asset><mesh file="meshes/visual/body.stl"/>'
+                b'<mesh file="meshes/collision/foot.obj"/></asset></mujoco>')
+
+        def pack(kind, entry, xml, meshes, rev=revision):
+            rows = {entry: xml, 'NOTICE.txt': b'Revision: ' + rev + b'\n', **meshes}
+            raw = tar_data(*[(f'model/{path}', data) for path, data in rows.items()])
+            data = gzip.compress(raw.getvalue(), mtime=0)
+            getattr(args, kind).write_bytes(data)
+            return release.digest(data)
+
+        args.urdf_sha256 = pack('urdf', 'robot.urdf', urdf, {visual: b'visual'})
+        args.mjcf_sha256 = pack('mjcf', 'robot.xml', mjcf, {visual: b'visual', collision: b'collision'})
+        pin = release.project_model_packages(args)
+        manifest, inventory = release.read_description_projection(args.output, pin)
+        self.assertEqual(release.json_object(manifest)['source']['packages'],
+                         {'urdf': args.urdf_sha256, 'mjcf': args.mjcf_sha256})
+        self.assertEqual(set(inventory), {*release.XML_ROOTS, visual, 'mjcf/collision/foot.obj'})
+        self.assertIn(b'filename="../meshes/visual/body.stl"', (args.output / 'urdf/robot.urdf').read_bytes())
+        self.assertIn(b'file="collision/foot.obj"', (args.output / 'mjcf/robot.xml').read_bytes())
+
+        args.output = self.root / 'rejected'
+        args.urdf_sha256 = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'URDF archive SHA-256 differs'):
+            release.project_model_packages(args)
+        args.urdf_sha256 = release.sha256_file(args.urdf)
+        for geom, rev, error in [(b'different', revision, 'disagree on shared mesh'),
+                                 (b'visual', b'2' * 40, 'different revisions')]:
+            args.mjcf_sha256 = pack('mjcf', 'robot.xml', mjcf, {visual: geom, collision: b'collision'}, rev)
+            with self.assertRaisesRegex(ValueError, error):
+                release.project_model_packages(args)
+        for footer in (revision + b'\nRevision: 123456789abc', revision + b'\ntrailing line'):
+            args.mjcf_sha256 = pack('mjcf', 'robot.xml', mjcf, {visual: b'visual', collision: b'collision'}, footer)
+            with self.assertRaisesRegex(ValueError, 'one final full Revision'):
+                release.project_model_packages(args)
+        self.assertFalse(args.output.exists())
+
     def test_deterministic_description_projection(self):
         source = self.root / 'source'
         source.mkdir()
@@ -109,6 +152,8 @@ class ReleaseAssetsTest(unittest.TestCase):
         args = SimpleNamespace(source=source, output=self.root / 'first', source_ref='refs/heads/model',
                                manifest_sha256=release.digest(manifest))
         first = release.project(args)
+        projected_source = release.json_object((args.output / 'manifest.json').read_bytes())['source']
+        self.assertEqual(set(projected_source), {'commit', 'tree', 'ref', 'purpose', 'manifest_sha256'})
         with self.assertRaises(FileExistsError):
             release.project(args)
         second_source = self.root / 'source-copy'
@@ -213,6 +258,11 @@ class ReleaseAssetsTest(unittest.TestCase):
                 'version': 'fixture', 'contract_version': 'fixture', 'evidence_sha256': '2' * 64, 'sdk_inputs': []},
                 **fields}
 
+    def hardware_sdk(self, version, digest):
+        return {'asset': f'onboard-hardware-sdk-{version}.crate',
+                'build': {'cargo_package': 'onboard-hardware-sdk', 'version': version, 'sha256': digest,
+                          'evidence_sha256': 'e' * 64, 'sdk_inputs': [], 'platform': None}}
+
     def test_executables_use_the_selected_onboard_and_supplier_sources(self):
         onboard = {'commit': 'a' * 40, 'tree': 'b' * 40}
         skill_commit, skill_tree = 'c' * 40, 'd' * 40
@@ -269,20 +319,19 @@ class ReleaseAssetsTest(unittest.TestCase):
                                                materials_bytes=b'', materials_sha='')
 
     def test_board_providers_use_the_selected_hwi_release_and_sdk(self):
-        commit, tree, pin, sdk_sha = 'a' * 40, 'b' * 40, 'c' * 64, 'd' * 64
-        sdk = {'asset': 'onboard-hardware-sdk-0.9.0.crate', 'build': {
-            'repository': release.HWI_REPOSITORY, 'source_commit': commit, 'sha256': sdk_sha, 'evidence_sha256': pin}}
+        pin, sdk_sha = 'c' * 64, 'd' * 64
+        sdk = self.hardware_sdk('0.9.0', sdk_sha)
         board = {'sdks': {'hardware_interface': [sdk]}}
         assets = {sdk['asset']: sdk_sha}
-        supply = {'source_commit': commit, 'source_tree': tree, 'backend_version': '0.13.2',
-                  'sdk_version': '0.9.0', 'artifacts': assets}
+        supply = {'backend_version': '0.13.2', 'sdk_version': '0.9.0', 'artifacts': assets}
         entries = []
         for name, wire, config, digest in (('camera', 'ONBCAM01', 'hwi-camera-config-v1', '1' * 64),
                                            ('tactile', 'ONBTAC01', 'hwi-tactile-config-v2', '2' * 64),
                                            ('attitude', release.HWI_ATTITUDE_WIRE, 'hwi-attitude-config-v3', '3' * 64)):
             identifier = release.HWI_ATTITUDE if name == 'attitude' else name
             item = self.board_artifact({'id': identifier, 'config_version': config})
-            item['build'].update(repository=release.HWI_REPOSITORY, version='0.13.2', contract_version=wire,
+            item['build'].update(repository=None, source_commit=None, hardware_release_sha256=pin,
+                                 version='0.13.2', contract_version=wire,
                                  evidence_sha256='5' * 64, sha256=digest, sdk_inputs=[sdk_sha])
             entries.append(item)
             assets[f'onboard-{name}-provider-linux-aarch64'] = digest
@@ -290,10 +339,13 @@ class ReleaseAssetsTest(unittest.TestCase):
         profile = {'media': {'front': {'artifact': 'camera'}, 'left': {'artifact': 'tactile'}}}
         self.assertEqual(release.verify_hwi_providers(by_id, board, profile, supply, pin),
                          {'camera', 'tactile', release.HWI_ATTITUDE})
-        for field, value in (('sha256', '2' * 64), ('source_commit', '0' * 40), ('repository', release.ONBOARD_REPOSITORY),
-                             ('sdk_inputs', []), ('contract_version', 'ONBTAC01')):
+        for field, value in (('sha256', '2' * 64), ('hardware_release_sha256', '0' * 64),
+                             ('version', '0.13.1'), ('sdk_inputs', []), ('contract_version', 'ONBTAC01')):
             with self.subTest(field=field), patch.dict(by_id['camera']['build'], {field: value}), self.assertRaises(ValueError):
                 release.verify_hwi_providers(by_id, board, profile, supply, pin)
+        with patch.dict(by_id['camera']['build'], repository=release.ONBOARD_REPOSITORY,
+                        source_commit='0' * 40), self.assertRaisesRegex(ValueError, 'Invalid Hardware Interface'):
+            release.board_inventory(entries)
         with self.assertRaisesRegex(ValueError, 'pinned HWI release manifest'):
             release.verify_hwi_providers(by_id, board, profile, None, None)
         with patch.dict(sdk['build'], {'sha256': '0' * 64}), self.assertRaisesRegex(ValueError, 'Board hardware SDK'):
@@ -374,7 +426,7 @@ class ReleaseAssetsTest(unittest.TestCase):
         control = {'source_commit': '1' * 40, 'sha256': '2' * 64}
         hardware_sha = '3' * 64
         task_api, skill_sdk = '6' * 64, '7' * 64
-        selected = {'hardware_interface': [{'build': {'sha256': hardware_sha}}],
+        selected = {'hardware_interface': [self.hardware_sdk('0.12.0', hardware_sha)],
                     'robot_control': [{'asset': sdk_name, 'build': control}],
                     'skill_execution': [{'build': {'sha256': digest}} for digest in (skill_sdk, task_api)]}
         board = {'onboard': {'sdk_inputs': []},
@@ -398,6 +450,12 @@ class ReleaseAssetsTest(unittest.TestCase):
         with patch.dict(board['skill-runtime'], sdk_inputs=['5' * 64]):
             with self.assertRaisesRegex(ValueError, 'Skill Runtime Control SDK differs'):
                 release.verify_control_sdk_inputs(board, selected, handoff)
+        hardware = selected['hardware_interface'][0]['build']
+        for field, value in (('cargo_package', 'onboard-robot-control-sdk'), ('version', '0.12.1'),
+                             ('source_commit', '1' * 40), ('evidence_sha256', 'unapproved')):
+            with self.subTest(field=field), patch.dict(hardware, {field: value}), self.assertRaisesRegex(
+                    ValueError, 'Invalid approved Board Hardware Interface SDK archive'):
+                release.verify_control_sdk_inputs(board, selected, handoff)
 
     def test_seal_publication_rechecks_identity_and_preserves_existing_output(self):
         identity = {'commit': 'a' * 40, 'tree': 'b' * 40}
@@ -412,6 +470,79 @@ class ReleaseAssetsTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 release.publish_stage(stage, output, identity)
         self.assertTrue(stage.is_dir())
+
+    def test_seal_publishes_projection_and_supplier_digest_without_supplier_manifest(self):
+        identity = {'commit': 'a' * 40, 'tree': 'b' * 40}
+        source = {'commit': 'c' * 40, 'tree': 'd' * 40}
+        projection = release.encoded({'source': source, 'transform': 'fixture'})
+        board = self.root / 'board'
+        evidence = self.root / 'evidence'
+        board.mkdir()
+        for target, names in (('board', release.BOARD_EVIDENCE), ('native', release.NATIVE_EVIDENCE)):
+            for name in names:
+                path = evidence / target / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'{}')
+        board_archive = board / 'board-runtime.tar'
+        board_archive.write_bytes(tar_data().read())
+        native = self.root / 'simulation-fixture.tar.gz'
+        native.write_bytes(gzip.compress(tar_data().read()))
+        records = self.root / 'build-records.json'
+        records.write_bytes(release.encoded({'schema_version': 2, 'records': []}))
+        (board / 'release.json').write_bytes(release.encoded({
+            'archive_sha256': release.sha256_file(board_archive),
+            'build_records_sha256': release.sha256_file(records),
+            'release': {'schema_version': 7, 'release_version': '0.1.0-rc.1', 'robot': 'm3.2',
+                        'board_runtime': {'artifacts': []}, 'sdks': {}},
+        }))
+        materials, skill, supplier = [self.root / f'{name}.json' for name in ('materials', 'skill', 'supplier')]
+        for path in (materials, skill, evidence / 'board/chrome.json'):
+            path.write_bytes(b'{"observed":{}}')
+        supplier.write_bytes(release.encoded({'status': 'released', 'backend_version': '0.18.0',
+                                               'sdk_version': '0.12.0', 'release': {'tag': 'v0.18.0'}}))
+        pin = release.sha256_file(supplier)
+        args = SimpleNamespace(board=board, simulation=native, build_records=records, evidence=evidence,
+                               build_records_sha256=release.sha256_file(records), simulation_materials=materials,
+                               simulation_materials_sha256=release.sha256_file(materials), description=self.root,
+                               description_sha256=release.digest(projection), skill_handoff=skill,
+                               skill_handoff_sha256=release.sha256_file(skill), hwi_manifest=supplier,
+                               hwi_manifest_sha256=pin, output=self.root / 'output')
+        targets = ({'scene': {}}, 'f' * 64, {}, set(), source)
+        with patch.object(release, 'checkout_identity', return_value=(identity['commit'], identity['tree'])), \
+             patch.object(release, 'read_description_projection', return_value=(projection, {})), \
+             patch.object(release, 'verify_targets', return_value=targets), patch.object(release, 'verify_replays'):
+            args.hwi_manifest_sha256 = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'HWI release manifest SHA-256 differs'):
+                release.seal(args)
+            self.assertFalse(args.output.exists())
+            args.hwi_manifest_sha256 = pin
+            mismatched = ({'scene': {}, 'release_names': release.linux_release_names('0.1.0-rc.2')}, *targets[1:])
+            with patch.object(release, 'verify_targets', return_value=mismatched):
+                with self.assertRaisesRegex(ValueError, 'Native and Board release names differ'):
+                    release.seal(args)
+            self.assertFalse(args.output.exists())
+            self.assertEqual(release.seal(args), release.sha256_file(args.output / 'release-manifest.json'))
+            for unbound in ({'commit': source['commit']}, {'packages': {'urdf': 'e' * 64, 'mjcf': 'f' * 64}}):
+                unchecked = release.encoded({'source': unbound})
+                with self.subTest(source=unbound), patch.object(
+                        release, 'read_description_projection', return_value=(unchecked, {})), \
+                     self.assertRaisesRegex(ValueError, 'requires a Description Git projection'):
+                    release.seal(args)
+        index = release.load(args.output, 'release-manifest.json')
+        archive_name = 'onboard-v0.1.0-rc.1-linux-x86_64.tar.gz'
+        self.assertEqual(index['release_names'], {
+            'release_version': '0.1.0-rc.1', 'tag': 'v0.1.0-rc.1', 'title': 'Onboard v0.1.0-rc.1',
+            'platform': 'linux-x86_64', 'archive': archive_name,
+        })
+        self.assertEqual(index['targets']['linux-x86_64']['archive'], release.file_record(args.output / archive_name))
+        self.assertEqual((args.output / archive_name).read_bytes(), native.read_bytes())
+        self.assertIn(f'{release.sha256_file(native)}  {archive_name}\n', (args.output / 'SHA256SUMS').read_text())
+        self.assertEqual(index['provenance']['description'], source | {
+            'runtime_manifest_sha256': args.description_sha256, 'transform': 'fixture'})
+        self.assertEqual(index['provenance']['hardware_interface'], {
+            'release_tag': 'v0.18.0', 'manifest_sha256': pin})
+        with tarfile.open(args.output / 'release-evidence.tar') as archive:
+            self.assertNotIn('hardware-interface/manifest.json', archive.getnames())
 
     def test_dirty_checkout_and_archive_identity_are_rejected(self):
         def git(*args):

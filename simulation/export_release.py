@@ -22,14 +22,16 @@ if not __package__:
 from build.cargo_manifest import checkout_identity
 from build.locked_json import json_object
 from build.motion_profile import direct_motion_actions
-from build.release_assets import confined_file, read_description_projection
+from build.release_assets import (
+    LINUX_SIMULATION_TARGET, confined_file, linux_release_names, read_description_projection, scene_matches_description,
+)
 from simulation.camera_supply import CAMERA_BUILD_RECORD, CAMERA_EXECUTABLE, read_camera_build
 from simulation.control_supply import (
     CONTROL_EXECUTABLE, PYTHON_DIRECTORY, REQUIREMENTS, hex_digest, read_control_build, stage_control_runtime,
 )
 from simulation.launch import (
     CHECKOUT, camera_provider_settings, console_media_arguments, desktop_browser, is_linux_x86_64_elf,
-    realtime_settings, resolve_profile_paths, simulation_identities, stage_payload,
+    payload_members, realtime_settings, resolve_profile_paths, simulation_identities, stage_payload,
 )
 from simulation.python_runtime import compile_modules, stage_python_dependencies, verify_sourceless_tree
 
@@ -105,7 +107,7 @@ def download_wheels(root, wheelhouse, destination):
     ], check=True, stdout=sys.stderr, env=os.environ | {"PIP_CONFIG_FILE": os.devnull})
 
 
-def stage_binaries(root, profile, expected, *, identity=None):
+def stage_binaries(root, profile, expected, *, identity=None, executable_paths=()):
     active = BINARIES.copy()
     if profile.get("realtime") is None:
         del active["realtime_relay"]
@@ -114,6 +116,13 @@ def stage_binaries(root, profile, expected, *, identity=None):
     if not isinstance(expected, dict) or expected.keys() != active.keys():
         raise ValueError("Simulation materials must identify exactly the configured Linux executables")
     executables = profile["executables"]
+    overrides = {}
+    for role, path in executable_paths:
+        if role not in active or role not in executables:
+            raise ValueError(f"Cannot set the build path of an unconfigured simulation executable: {role}")
+        if role in overrides:
+            raise ValueError(f"Duplicate simulation executable build path: {role}")
+        overrides[role] = Path(path).resolve(strict=True)
     artifacts = {}
     for key, name in active.items():
         record = expected[key]
@@ -125,13 +134,14 @@ def stage_binaries(root, profile, expected, *, identity=None):
                 or not hex_digest(record["source_commit"], 40) or not hex_digest(record["source_tree"], 40)
                 or not hex_digest(record["sha256"], 64)):
             raise ValueError(f"Invalid simulation build identity: {key}")
-        data = read_locked(Path(executables[key]), record["sha256"])
+        executable = overrides.get(key, Path(executables[key]))
+        data = read_locked(executable, record["sha256"])
         if not is_linux_x86_64_elf(data):
             raise ValueError(f"Simulation release executable must be a Linux x86-64 ELF: {key}")
         member = f"bin/{name}"
         stage_file(root, member, data).chmod(0o755)
         if key == "control":
-            build_path = Path(executables[key]).with_name("build.json")
+            build_path = executable.with_name("build.json")
             if build_path.parent.name != "bin":
                 raise ValueError("Simulation Control supplier must place its executable and build record under bin/")
             build_bytes = build_path.read_bytes()
@@ -140,7 +150,7 @@ def stage_binaries(root, profile, expected, *, identity=None):
             stage_file(root, "bin/build.json", build_bytes)
             stage_control_runtime(supplier, root, build)
         elif key == "camera_provider":
-            build_path = Path(executables[key]).with_name(CAMERA_BUILD_RECORD)
+            build_path = executable.with_name(CAMERA_BUILD_RECORD)
             build_bytes = build_path.read_bytes()
             read_camera_build(build_bytes, record, identity or checkout_identity())
             stage_file(root, f"bin/{CAMERA_BUILD_RECORD}", build_bytes)
@@ -198,8 +208,7 @@ def stage_scene_files(source, expected, target, *, projection=None):
         projection_root, projection_bytes, geometry = projection
         description = scene["source"]["description"]
         projected_source = json_object(projection_bytes)["source"]
-        if (description["manifest_sha256"] != sha256(projection_bytes).hexdigest()
-                or any(description[key] != projected_source[key] for key in ("commit", "tree", "repository"))
+        if (not scene_matches_description(description, projected_source, sha256(projection_bytes).hexdigest())
                 or geometry != {name: pin for name, pin in files.items() if name != SCENE_FILES["actuator_parameters"]}):
             raise ValueError("Simulation scene differs from the selected Description projection")
     if (not inventory - geometry.keys() <= present <= inventory
@@ -261,6 +270,18 @@ def tree_inventory(root):
     return members
 
 
+def validate_start_profile_payloads(root, inventory):
+    for path in sorted((root / "payload/start-profiles").glob("*/profile.json")):
+        profile = json_object(path.read_bytes())
+        directory = Path(profile["payload"]["directory"])
+        if directory.is_absolute() or not directory.parts or ".." in directory.parts:
+            raise ValueError("Bundled start Profile requires an archive-relative payload directory")
+        for member, expected in payload_members(profile).items():
+            key = (directory / member).as_posix()
+            if key not in inventory or inventory[key] != expected:
+                raise ValueError(f"Bundled start Profile {path.parent.name} payload differs: {member}")
+
+
 def write_archive(root, output):
     with output.open("xb") as file, GzipFile(fileobj=file, mode="wb", mtime=0, filename="") as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as archive:
@@ -278,6 +299,12 @@ def write_archive(root, output):
 
 
 def export(args):
+    if (args.output_directory is None) != (args.release_version is None):
+        raise ValueError("Supply --output-directory and --release-version together")
+    names = linux_release_names(args.release_version) if args.release_version is not None else None
+    output = args.output_directory / names["archive"] if names is not None else args.output
+    if output.exists() or output.is_symlink():
+        raise ValueError(f"Simulation release output already exists: {output}")
     commit, tree = checkout_identity()
     materials = json_object(read_locked(args.materials, args.materials_sha256))
     if (materials.keys() != {"schema_version", "profile_sha256", "executables"}
@@ -306,16 +333,15 @@ def export(args):
         if profile["payload"]["sha256"].get("description/manifest.json") != args.description_sha256:
             raise ValueError("The Simulation Profile must lock the selected Description projection manifest")
         projection = (args.description, *read_description_projection(args.description, args.description_sha256))
-    if args.output.exists():
-        raise ValueError("Simulation release output must not already exist")
     if (sys.platform != "linux" or os.uname().machine != "x86_64"
             or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
         raise ValueError("Simulation release export requires Linux x86-64 CPython 3.12")
-    with TemporaryDirectory(prefix="onboard-simulation-export-", dir=args.output.parent) as temporary:
+    with TemporaryDirectory(prefix="onboard-simulation-export-", dir=output.parent) as temporary:
         root = Path(temporary) / ARCHIVE_ROOT
         root.mkdir()
         stage_code(root)
-        artifacts = stage_binaries(root, profile, materials["executables"], identity=(commit, tree))
+        artifacts = stage_binaries(root, profile, materials["executables"], identity=(commit, tree),
+                                   executable_paths=args.executable)
         wheels = root.parent / "wheels"
         download_wheels(root, args.wheelhouse, wheels)
         build = json_object((root / "bin/build.json").read_bytes())
@@ -331,7 +357,7 @@ def export(args):
         profile_bytes = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode()
         stage_file(root, "profile.json", profile_bytes)
         release = {
-            "schema_version": 1, "target": "linux-x86_64",
+            "schema_version": 1, "target": LINUX_SIMULATION_TARGET,
             "onboard": {"source_commit": commit, "source_tree": tree},
             "materials_sha256": args.materials_sha256,
             "source_profile_sha256": materials["profile_sha256"],
@@ -342,9 +368,13 @@ def export(args):
             "skill_library": {"path": profile["skill"]["library"]["manifest"],
                               "sha256": profile["skill"]["library"]["sha256"]},
         }
+        if names is not None:
+            release["release_names"] = names
         stage_file(root, "release.json", (json.dumps(release, indent=2, sort_keys=True) + "\n").encode())
         verify_sourceless_tree(root)
-        sums = "".join(f"{digest}  {member}\n" for member, digest in tree_inventory(root).items())
+        inventory = tree_inventory(root)
+        validate_start_profile_payloads(root, inventory)
+        sums = "".join(f"{digest}  {member}\n" for member, digest in inventory.items())
         stage_file(root, "SHA256SUMS", sums.encode())
         if checkout_identity() != (commit, tree):
             raise ValueError("Onboard source changed during simulation export")
@@ -352,17 +382,25 @@ def export(args):
         write_archive(root, archive)
         with archive.open("rb") as source:
             archive_sha256 = file_digest(source, "sha256").hexdigest()
-        os.link(archive, args.output)
-    return {"archive": str(args.output), "sha256": archive_sha256} | release
+        os.link(archive, output)
+    return {"archive": str(output), "sha256": archive_sha256} | release
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("profile", "materials", "wheelhouse", "output"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--materials-sha256", required=True)
-    parser.add_argument("--description", type=Path, help="Extracted runtime_geometry projection directory")
-    parser.add_argument("--description-sha256", help="Approved SHA-256 of the Description projection manifest")
+    parser.add_argument("--profile", type=Path, required=True, help="Approved simulation profile JSON")
+    parser.add_argument("--materials", type=Path, required=True, help="Matching export-materials.json")
+    parser.add_argument("--materials-sha256", required=True, help="Approved SHA-256 of export-materials.json")
+    parser.add_argument("--wheelhouse", type=Path, required=True, help="Wheel directory from the matching Robot Control build")
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", type=Path, help="Explicit archive path for an unversioned export")
+    destination.add_argument("--output-directory", type=Path,
+                             help="Directory for the versioned Linux archive; requires --release-version")
+    parser.add_argument("--release-version", help="Onboard release version without the v prefix")
+    parser.add_argument("--executable", action="append", default=[], nargs=2, metavar=("ROLE", "PATH"),
+                        help="Read a rebuilt executable from PATH without changing the approved Profile. Repeat per role.")
+    parser.add_argument("--description", type=Path, help="Directory containing the verified runtime geometry")
+    parser.add_argument("--description-sha256", help="Approved SHA-256 of the runtime geometry manifest")
     try:
         print(json.dumps(export(parser.parse_args()), indent=2, sort_keys=True))
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:

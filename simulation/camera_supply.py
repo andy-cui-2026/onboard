@@ -17,7 +17,7 @@ import tomllib
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build.board_artifacts import sha256_file
+from build.board_artifacts import release_sdk_dir, sha256_file
 from build.cargo_manifest import CHECKOUT, REGISTRY, checkout_identity
 from simulation.camera_identity import (
     CAMERA_BUILD_RECORD, CAMERA_EXECUTABLE, CAMERA_REPOSITORY, CAMERA_TARGET, read_camera_receipt,
@@ -33,16 +33,13 @@ def camera_build_inputs():
     packages = tomllib.loads(lock.decode())["package"]
     camera, = [item for item in packages if item["name"] == CAMERA_EXECUTABLE and "source" not in item]
     hardware, = [item for item in packages if item["name"] == "onboard-hardware-sdk"]
-    inputs = CHECKOUT / "build/inputs"
-    archive = inputs / f'onboard-hardware-sdk-{hardware["version"]}.crate'
+    archive = release_sdk_dir() / f'onboard-hardware-sdk-{hardware["version"]}.crate'
     if hardware["source"] != REGISTRY or sha256_file(archive) != hardware["checksum"]:
         raise ValueError("Simulation camera must use the Onboard Hardware Interface SDK archive")
-    source = tomllib.loads((inputs / "hardware-interface.toml").read_text())
     return {
         "version": camera["version"],
         "cargo_lock_sha256": sha256(lock).hexdigest(),
         "archives": {"onboard-hardware-sdk": {
-            "source_commit": source["source_commit"],
             "version": hardware["version"],
             "sha256": hardware["checksum"],
         }},

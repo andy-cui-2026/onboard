@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use onboard_operator_client::{ControlClient, observation_payload};
-use onboard_robot_control_sdk::{BodyFeedbackSample, Observation};
+use onboard_robot_control_sdk::{BodyFeedbackSample, Observation, StandbyFeedbackSample};
 use serde_json::{Value, json};
 
 type Latest = Arc<Mutex<Option<Stream>>>;
@@ -53,6 +53,7 @@ struct Stream {
     boot: String,
     last_gap: Option<[u64; 2]>,
     feedback: Option<(Instant, Observation)>,
+    standby_feedback: Option<StandbyFeedbackSample>,
     gimbal: Option<(Instant, Observation)>,
     body_feedback: Option<BodyFeedbackSample>,
     receipt: Option<Observation>,
@@ -84,11 +85,18 @@ impl Observations {
             .to_owned();
         let latest = Latest::default();
         let shared = latest.clone();
+        let observer_boot = local_boot.clone();
         thread::Builder::new()
             .name("robot-observations".into())
             .spawn(move || {
                 loop {
-                    let result = consume(&operator, &socket, binding.as_deref(), &shared);
+                    let result = consume(
+                        &operator,
+                        &socket,
+                        binding.as_deref(),
+                        &observer_boot,
+                        &shared,
+                    );
                     *shared.lock().unwrap() = None;
                     if let Err(error) = result {
                         eprintln!("Robot Control observations: {error:#}");
@@ -111,6 +119,7 @@ impl Observations {
         };
         let now = (stream.boot == self.local_boot
             && (stream.body_feedback.is_some()
+                || stream.standby_feedback.is_some()
                 || matches!(
                     stream.gimbal,
                     Some((
@@ -138,12 +147,24 @@ impl Observations {
                 .map(|age| age <= max_age),
             _ => None,
         };
-        let body_feedback = stream.body_feedback.as_ref().filter(|sample| {
-            now.is_some_and(|now| {
-                Duration::from_nanos(sample.last_observed_at.ns) <= now
-                    && now < Duration::from_nanos(sample.valid_until.ns)
-            })
+        let body_feedback = stream.body_feedback.as_ref().and_then(|sample| {
+            let remaining = sample_window(now?, sample.last_observed_at.ns, sample.valid_until.ns)?;
+            Some((sample, remaining.as_millis() as u64))
         });
+        let standby = stream.standby_feedback.as_ref().and_then(|sample| {
+            sample_window(now?, sample.finished_at.ns, sample.valid_until.ns)
+                .map(|remaining| (sample, remaining.as_millis() as u64))
+        });
+        let feedback = if let Some((sample, _)) = standby {
+            serde_json::to_value(sample)?
+        } else {
+            stream
+                .feedback
+                .as_ref()
+                .map(|(_, frame)| observation_payload(frame))
+                .transpose()?
+                .unwrap_or(Value::Null)
+        };
         let gimbal_recent = stream
             .gimbal
             .as_ref()
@@ -156,16 +177,26 @@ impl Observations {
         Ok(json!({
             "connected": true,
             "started": stream.started,
-            "feedback": stream.feedback.as_ref().map(|(_, frame)| observation_payload(frame)).transpose()?,
-            "feedback_recently_received": stream.feedback.as_ref().is_some_and(|(at, _)| at.elapsed() <= self.receive_window),
-            "feedback_fresh": fresh,
+            "feedback": feedback,
+            "feedback_recently_received": standby.is_some() || stream.feedback.as_ref().is_some_and(|(at, _)| at.elapsed() <= self.receive_window),
+            "feedback_fresh": standby.map(|_| true).or(fresh),
+            "standby_feedback_valid_for_ms": standby.map(|(_, remaining)| remaining),
             "gimbal": gimbal,
             "gimbal_recently_received": gimbal_recent,
-            "body_feedback": body_feedback,
+            "body_feedback": body_feedback.map(|(sample, _)| sample),
+            "body_feedback_valid_for_ms": body_feedback.map(|(_, remaining)| remaining),
             "receipt": stream.receipt.as_ref().map(observation_payload).transpose()?,
             "last_gap": stream.last_gap,
         }))
     }
+}
+
+fn sample_window(now: Duration, observed_ns: u64, deadline_ns: u64) -> Option<Duration> {
+    if Duration::from_nanos(observed_ns) > now {
+        return None;
+    }
+    let remaining = Duration::from_nanos(deadline_ns).checked_sub(now)?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 fn gimbal_snapshot(
@@ -220,6 +251,7 @@ fn consume(
     operator: &ControlClient,
     socket: &Path,
     binding: Option<&str>,
+    local_boot: &str,
     latest: &Latest,
 ) -> Result<()> {
     let mut watch = operator.watch(socket)?;
@@ -228,10 +260,13 @@ fn consume(
         binding.is_none_or(|binding| started.binding() == binding),
         "Robot Control observation binding differs from configured binding"
     );
+    let started_at = started.clock().ns;
+    let same_boot = started.clock().boot == local_boot;
     *latest.lock().unwrap() = Some(Stream {
         started: observation_payload(started.observation())?,
         boot: started.clock().boot.clone(),
         feedback: None,
+        standby_feedback: None,
         gimbal: None,
         body_feedback: None,
         receipt: None,
@@ -243,15 +278,35 @@ fn consume(
         if event.missing.is_some() {
             stream.last_gap = event.missing;
             stream.body_feedback = None;
+            stream.standby_feedback = None;
         }
         match event.observation {
             Observation::Feedback { .. } | Observation::TeachingFeedback { .. } => {
                 stream.feedback = Some((Instant::now(), event.observation));
+                stream.standby_feedback = None;
             }
             Observation::GimbalFeedback { .. } => {
                 stream.gimbal = Some((Instant::now(), event.observation))
             }
             Observation::BodyFeedback { sample, .. } => stream.body_feedback = sample,
+            Observation::StandbyFeedback { sample: None, .. } => stream.standby_feedback = None,
+            Observation::StandbyFeedback {
+                sample: Some(sample),
+                ..
+            } => {
+                if same_boot
+                    && sample.started_at.ns >= started_at
+                    && sample_window(
+                        monotonic_now()?,
+                        sample.finished_at.ns,
+                        sample.valid_until.ns,
+                    )
+                    .is_some()
+                {
+                    stream.feedback = None;
+                    stream.standby_feedback = Some(sample);
+                }
+            }
             Observation::TeachingEnded { .. } => {}
             Observation::Receipt { .. } => stream.receipt = Some(event.observation),
             Observation::Started { .. } => unreachable!("Verified observation event"),

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const RELEASE_SCHEMA: u32 = 7;
 const BUILD_RECORDS_SCHEMA: u32 = 2;
-const HWI_REPOSITORY: &str = "mimicverse/onboard-hardware-interface";
+const HARDWARE_SDK: &str = "onboard-hardware-sdk";
 pub(crate) const ATTITUDE: &str = "onboard-attitude-provider";
 pub(crate) const ATTITUDE_PROFILE: &str = "hwi-attitude-config-v3";
 const ATTITUDE_WIRE: &str = "onboard-body-attitude-v2";
@@ -183,6 +183,10 @@ pub struct Build {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_tree: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cargo_package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hardware_release_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     version: String,
     contract_version: String,
@@ -219,6 +223,8 @@ impl Build {
             repository: None,
             source_commit: None,
             source_tree: None,
+            cargo_package: None,
+            hardware_release_sha256: None,
             role: None,
             version: "1".into(),
             contract_version: "walk-policy-v1".into(),
@@ -236,18 +242,37 @@ impl Build {
             !self.contract_version.trim().is_empty(),
             "contract version is empty"
         );
-        match (&self.repository, &self.source_commit, self.policy_asset) {
-            (Some(repository), Some(source), None) => {
+        match (
+            &self.repository,
+            &self.source_commit,
+            self.cargo_package.as_deref(),
+            &self.hardware_release_sha256,
+            self.policy_asset,
+        ) {
+            (Some(repository), Some(source), None, None, None) => {
                 ensure!(!repository.trim().is_empty(), "repository is empty");
                 ensure_hex(source, 40).context("invalid build source commit")?;
             }
-            (None, None, Some(_)) => {
+            (None, None, Some(HARDWARE_SDK), None, None) => {
+                ensure!(
+                    self.platform.is_none() && self.sdk_inputs.is_empty() && self.role.is_none(),
+                    "the Hardware Interface SDK must be a standalone Cargo archive"
+                );
+            }
+            (None, None, None, Some(release), None) => {
+                ensure_hex(release, 64).context("invalid Hardware Interface release SHA-256")?;
+                ensure!(
+                    self.platform == Some(Platform::LinuxAarch64) && self.role.is_none(),
+                    "a Hardware Interface release executable requires Linux AArch64"
+                );
+            }
+            (None, None, None, None, Some(_)) => {
                 ensure!(
                     self.platform.is_none() && self.sdk_inputs.is_empty(),
                     "imported policy data cannot declare a platform or SDK inputs"
                 );
             }
-            _ => bail!("expected a Git build source or an imported policy asset"),
+            _ => bail!("expected exactly one approved build source"),
         }
         if let Some(tree) = &self.source_tree {
             ensure!(
@@ -314,6 +339,7 @@ impl SdkPins {
     }
 
     fn validate(&self) -> Result<()> {
+        self.hardware_sdk()?;
         let mut subjects = BTreeSet::new();
         let mut pending = Vec::new();
         for (layer, pins) in self.layers() {
@@ -367,7 +393,9 @@ impl SdkPins {
         let layers = self.layers();
         let owner = layers
             .iter()
-            .position(|(_, pins)| pins[0].build.repository == build.repository)
+            .position(|(_, pins)| {
+                build.repository.is_some() && pins[0].build.repository == build.repository
+            })
             .with_context(|| {
                 format!(
                     "{} does not own an SDK layer in this release",
@@ -474,6 +502,14 @@ impl SdkPins {
                 && build.source_commit == installer.source_commit,
             "board application must come from the same Onboard source as the installer"
         );
+        if let (Some(application_tree), Some(installer_tree)) =
+            (&build.source_tree, &installer.source_tree)
+        {
+            ensure!(
+                application_tree == installer_tree,
+                "board application source tree differs from the Onboard installer source tree"
+            );
+        }
         let expected = match role {
             BoardApplication::RealtimeRelay => {
                 ensure!(
@@ -513,11 +549,18 @@ impl SdkPins {
 
 impl SdkPin {
     fn validate(&self, layer: &str) -> Result<()> {
-        ensure!(
-            self.build.repository.as_deref() == Some(&format!("mimicverse/onboard-{layer}")),
-            "repository {:?} does not provide the {layer} SDK",
-            self.build.repository
-        );
+        let valid_source = match layer {
+            "hardware-interface" => {
+                self.build.cargo_package.as_deref() == Some(HARDWARE_SDK)
+                    && self.asset == format!("{HARDWARE_SDK}-{}.crate", self.build.version)
+            }
+            "robot-control" => self.build.repository.as_deref() == Some(ROBOT_CONTROL_REPOSITORY),
+            "skill-execution" => {
+                self.build.repository.as_deref() == Some(SKILL_EXECUTION_REPOSITORY)
+            }
+            _ => false,
+        };
+        ensure!(valid_source, "invalid archive source for the {layer} SDK");
         ensure!(
             self.build.platform.is_none(),
             "SDK requires a platform-independent build record"
@@ -604,6 +647,7 @@ impl Package {
         let mut ids = BTreeSet::new();
         let mut paths = BTreeSet::new();
         let mut media_builds = BTreeSet::new();
+        let mut hardware_release = None;
         for artifact in &self.artifacts {
             artifact
                 .validate()
@@ -624,6 +668,7 @@ impl Package {
             let application = artifact.board_application();
             let board_control = artifact.is_board_control();
             let skill = artifact.is_skill_provider();
+            let media = artifact.media_provider()?;
             ensure!(
                 !skill || (application.is_none() && !board_control),
                 "artifact {:?} cannot declare both its reserved role and the Skill Runtime role",
@@ -663,12 +708,21 @@ impl Package {
                     artifact.id
                 );
                 sdks.validate_board_control_inputs(artifact)
-            } else if artifact.id == ATTITUDE {
+            } else if artifact.id == ATTITUDE || media.is_some() {
                 let hardware = sdks.hardware_sdk()?;
+                let release = artifact
+                    .build
+                    .hardware_release_sha256
+                    .as_deref()
+                    .context("Board Hardware Interface provider has no approved release")?;
+                let identity = (release, artifact.build.version.as_str());
                 ensure!(
-                    artifact.build.source_commit == hardware.source_commit
-                        && artifact.build.sdk_inputs.as_slice() == [hardware.sha256.as_str()],
-                    "Board attitude provider requires the selected Hardware Interface SDK from the same release"
+                    *hardware_release.get_or_insert(identity) == identity,
+                    "Board Hardware Interface providers must come from the same approved release"
+                );
+                ensure!(
+                    artifact.build.sdk_inputs.as_slice() == [hardware.sha256.as_str()],
+                    "Board Hardware Interface provider requires the selected Hardware Interface SDK"
                 );
                 Ok(())
             } else if skill {
@@ -688,7 +742,7 @@ impl Package {
                 format!("invalid SDK build input for artifact {:?}", artifact.id)
             })?;
             ensure!(
-                artifact.media_provider()?.is_none() || media_builds.insert(&artifact.build.sha256),
+                media.is_none() || media_builds.insert(&artifact.build.sha256),
                 "duplicate media executable for {:?}; configure instances in the profile",
                 artifact.id
             );
@@ -806,8 +860,7 @@ impl Artifact {
     }
 
     pub(crate) fn media_provider(&self) -> Result<Option<MediaProvider>> {
-        let hardware =
-            self.build.repository.as_deref() == Some(HWI_REPOSITORY) && self.id != ATTITUDE;
+        let hardware = self.build.hardware_release_sha256.is_some() && self.id != ATTITUDE;
         let wire = match self.build.contract_version.as_str() {
             "ONBCAM01" => Some(MediaProvider::Camera),
             "ONBTAC01" => Some(MediaProvider::Tactile),
@@ -816,7 +869,7 @@ impl Artifact {
         let known_config = [MediaProvider::Camera, MediaProvider::Tactile]
             .iter()
             .any(|kind| self.config_version.as_deref() == Some(kind.version()));
-        if !(hardware && self.executable || wire.is_some() || known_config) {
+        if !(hardware || wire.is_some() || known_config) {
             return Ok(None);
         }
         let media =
@@ -850,6 +903,10 @@ impl Artifact {
 
     fn validate(&self) -> Result<()> {
         ensure!(
+            self.build.cargo_package.is_none(),
+            "a standalone SDK archive cannot be a Board Runtime artifact"
+        );
+        ensure!(
             valid_launch_id(&self.id),
             "artifact ID must have 1 to 64 lowercase letters, digits or hyphens"
         );
@@ -860,7 +917,7 @@ impl Artifact {
                         && !matches!(part, "." | "..")
                         && part
                             .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
                 }),
                 "invalid relative payload path {path:?}"
             );
@@ -871,7 +928,7 @@ impl Artifact {
         {
             ensure!(
                 self.id == ATTITUDE
-                    && self.build.repository.as_deref() == Some(HWI_REPOSITORY)
+                    && self.build.hardware_release_sha256.is_some()
                     && self.build.contract_version == ATTITUDE_WIRE
                     && self.config_version.as_deref() == Some(ATTITUDE_PROFILE)
                     && self.config_entry.is_none()

@@ -19,12 +19,57 @@ from simulation.control_supply import (
 )
 from simulation.export_release import (
     BINARIES, stage_binaries, stage_scene_files, validate_desktop_browser, validate_onnx_runtime_payload,
+    tree_inventory, validate_start_profile_payloads,
 )
 from simulation.launch import stage_payload
 from simulation.python_runtime import verify_sourceless_tree
 
 
 class SupplierRuntimeTests(unittest.TestCase):
+    def test_bundled_start_profile_requires_its_own_model_pin(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "payload/start-profiles/quadrupedal-home/profile.json"
+            profile.parent.mkdir(parents=True)
+            model = root / "payload/policy.onnx"
+            model.write_bytes(b"current model")
+            pin = sha256(model.read_bytes()).hexdigest()
+            scene = root / "payload/scene/scene.json"
+            scene.parent.mkdir()
+            scene.write_bytes(b"locked scene")
+            pins = {"policy.onnx": pin, "scene/scene.json": sha256(scene.read_bytes()).hexdigest()}
+            profile.write_text(json.dumps({"scene": "payload/scene/scene.json",
+                                           "payload": {"directory": "payload", "sha256": pins}}))
+            validate_start_profile_payloads(root, tree_inventory(root))
+            model.write_bytes(b"updated model")
+            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload differs: policy.onnx"):
+                validate_start_profile_payloads(root, tree_inventory(root))
+            model.unlink()
+            with self.assertRaisesRegex(ValueError, "quadrupedal-home payload differs: policy.onnx"):
+                validate_start_profile_payloads(root, tree_inventory(root))
+
+    def test_bundled_start_profile_shares_startup_scene_contract(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "payload/start-profiles/other/profile.json"
+            path.parent.mkdir(parents=True)
+            scene = "payload/scene/scene.json"
+            pins = {"scene/scene.json": "1" * 64}
+            cases = (
+                (scene, {}, "locked scene"),
+                (scene, {"model.onnx": "2" * 64}, "locked scene"),
+                ("payload/model.onnx", pins, "locked scene"),
+                (scene, pins | {"scene/visual.stl": "2" * 64}, "declared by the scene manifest"),
+            )
+            for location, inventory, message in cases:
+                with self.subTest(location=location, inventory=inventory):
+                    profile = {"scene": location, "payload": {"directory": "payload", "sha256": inventory}}
+                    path.write_text(json.dumps(profile))
+                    with self.assertRaisesRegex(ValueError, message):
+                        validate_start_profile_payloads(root, tree_inventory(root))
+                    with self.assertRaisesRegex(ValueError, message):
+                        stage_payload(profile, root / "run", stage_scene=stage_scene_files)
+
     def test_stages_the_approved_receipt_and_runtime_bytes(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -70,6 +115,24 @@ class SupplierRuntimeTests(unittest.TestCase):
                 self.assertEqual((launched / name).read_bytes(), (package / name).read_bytes())
             self.assertFalse((package / f"bin/{CAMERA_EXECUTABLE}").exists())
             self.assertFalse((package / f"bin/{CAMERA_BUILD_RECORD}").exists())
+
+            portable = {"executables": {role: f"bin/{BINARIES[role]}" for role in roles}}
+            rebuilt = root / "rebuilt"
+            stage_binaries(rebuilt, portable, roles, executable_paths=executables.items())
+            for path in package.rglob("*"):
+                if path.is_file():
+                    self.assertEqual((rebuilt / path.relative_to(package)).read_bytes(), path.read_bytes())
+            self.assertEqual(portable["executables"], {role: f"bin/{BINARIES[role]}" for role in roles})
+
+            with self.assertRaisesRegex(ValueError, "unconfigured.*camera_provider"):
+                stage_binaries(root / "unconfigured", portable, roles,
+                               executable_paths=[("camera_provider", executable)])
+            with self.assertRaisesRegex(ValueError, "Duplicate.*control"):
+                stage_binaries(root / "duplicate-executable", portable, roles,
+                               executable_paths=[("control", executable)] * 2)
+            with self.assertRaisesRegex(ValueError, "digest differs"):
+                stage_binaries(root / "wrong-executable", portable, roles,
+                               executable_paths=[("control", executables["console"])])
 
             identity = control["source_commit"], control["source_tree"]
             camera = supplier / "bin" / CAMERA_EXECUTABLE
@@ -214,7 +277,7 @@ class SceneProjectionTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
                 pins[name] = sha256(data).hexdigest()
-            origin = {"commit": "a" * 40, "tree": "b" * 40, "repository": "mimicverse/description"}
+            origin = {"commit": "a" * 40, "tree": "b" * 40}
             projection = json.dumps({
                 "schema": "onboard.description-runtime/v1", "purpose": "runtime_geometry", "source": origin,
                 "files": [{"path": name, "bytes": len(data), "sha256": pins[name]} for name, data in files.items()],
@@ -251,6 +314,34 @@ class SceneProjectionTests(unittest.TestCase):
             self.assertEqual((package / "payload/description/manifest.json").read_bytes(), projection)
             for name, data in files.items():
                 self.assertEqual((package / "payload/scene" / name).read_bytes(), data)
+
+            git_identity = dict(origin)
+            for field in ("commit", "tree"):
+                origin = git_identity | {field: "0" * 40}
+                with self.subTest(field=field), self.assertRaisesRegex(
+                        ValueError, "differs from the selected Description projection"):
+                    stage(root / f"wrong-{field}")
+            origin = git_identity | {"repository": "example/models"}
+            with self.assertRaisesRegex(ValueError, "differs from the selected Description projection"):
+                stage(root / "undeclared-repository")
+            projection = json.dumps(json.loads(projection) | {"source": origin}).encode()
+            (geometry / "manifest.json").write_bytes(projection)
+            projection_pin = profile["payload"]["sha256"]["description/manifest.json"] = sha256(projection).hexdigest()
+            stage(root / "named-source")
+            origin = git_identity
+            with self.assertRaisesRegex(ValueError, "differs from the selected Description projection"):
+                stage(root / "missing-repository")
+
+            origin = {"packages": {"urdf": "a" * 64, "mjcf": "b" * 64}}
+            projection = json.dumps(json.loads(projection) | {"source": origin}).encode()
+            (geometry / "manifest.json").write_bytes(projection)
+            projection_pin = profile["payload"]["sha256"]["description/manifest.json"] = sha256(projection).hexdigest()
+            stage(root / "from-packages")
+            approved = origin
+            origin = {"packages": approved["packages"] | {"mjcf": "0" * 64}}
+            with self.assertRaisesRegex(ValueError, "differs from the selected Description projection"):
+                stage(root / "wrong-model-package")
+            origin = approved
 
             assets["visual_meshes"].append(mesh)
             with self.assertRaisesRegex(ValueError, "Invalid or duplicate simulation scene mesh"):

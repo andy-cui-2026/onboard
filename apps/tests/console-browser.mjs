@@ -191,6 +191,7 @@ try {
     const assertCancellationPending = async (inProgress = false) => {
       assert.equal(await hasDetail(inProgress ? "Cancellation in progress." : "Cancellation is unconfirmed."), true);
       assert.equal(await hasDetail("Device release confirmed."), false);
+      assert.equal(await hasDetail("Returned to the starting stand."), false);
       assert.equal(await evaluate(`${field("walk-handback")}.dataset.state`), undefined);
       assert.equal(await evaluate(`${field("walk-status")}.textContent.includes("Device released.")`), false);
       assert.equal((await saved()).pending, true);
@@ -198,6 +199,9 @@ try {
     };
     await until(() => evaluate(`!${field("walk-stop")}.hidden && !${field("walk-stop")}.disabled`),
       "the original protected run's Cancel skill");
+    assert.equal(await evaluate("document.title"), "Onboard Web Console");
+    assert.equal(await evaluate(`${field("task-field")}.firstChild.textContent.trim()`), "Task ID");
+    assert.equal(await evaluate(`${field("lookup-mode")}.options[0].textContent`), "Task ID");
     await evaluate(`${field("walk-handback")}.closest("details").open = true`);
     await click("walk-stop");
     if (reply.startsWith("auto-first-")) {
@@ -252,13 +256,22 @@ try {
       await evaluate('window.cancelAutoPhase = "confirmed"');
       await until(() => hasDetail("Explicit cancellation 4 · confirmed"), "confirmation of the original cancellation number");
       assert.equal(await hasDetail("Cancellation confirmed."), true);
+      const summary = await evaluate(`${field("walk-status")}.textContent`);
+      assert.match(summary, /Skill cancelled.*Device released/);
+      const verifiedReset = reply === "auto-first-ack-lost";
+      assert.equal(summary.includes("Returned to the starting stand."), verifiedReset);
+      const { nodes } = await send("Accessibility.getFullAXTree");
+      const byId = new Map(nodes.map(node => [node.nodeId, node]));
+      let announcement = nodes.find(node => node.role?.value === "StaticText" && node.name?.value === summary);
+      while (announcement && announcement.role?.value !== "status") announcement = byId.get(announcement.parentId);
+      assert.ok(announcement?.properties?.some(property => property.name === "live" && property.value.value === "polite"));
       assert.equal((await saved()).pending, false);
       assert.equal(await evaluate(`${field("walk-start")}.disabled`), false);
       const writes = await evaluate("window.cancelWrites");
       assert.deepEqual(writes, reply === "auto-first-undispatched" ? [request, request] : requests);
       await screenshot("cancel-recovery.png");
       await writeFile(join(evidence, "cancel-recovery.json"),
-        JSON.stringify({ writes, reads: await evaluate("window.cancelAutoReads") }, null, 2));
+        JSON.stringify({ writes, reads: await evaluate("window.cancelAutoReads"), summary }, null, 2));
       return;
     }
     await until(() => hasDetail("Explicit cancellation 4 · unconfirmed"), "the first cancellation receipt");
@@ -457,18 +470,73 @@ try {
     await until(async () => (await snapshot()).start, "preflight recovery after the failed Prepare");
     await click("walk-start");
     await until(async () => (await snapshot()).stop, "the adopted speed controls");
-    await evaluate(`window.skillServiceReplay.online = false;
-      document.dispatchEvent(new Event("visibilitychange"));`);
+    const original = await evaluate('sessionStorage.getItem("onboard-walk-original")');
+    await evaluate("window.skillServiceReplay.taskBusy = true");
+    await text("walk-task-state", "Task 101 · Active (last known)");
+    assert.equal((await snapshot()).service, "Available");
+    assert.equal((await snapshot()).stop, false);
+    await evaluate("window.skillServiceReplay.taskBusy = false");
+    await text("walk-task-state", "Task 101 · Active");
+    await evaluate(`Object.assign(window.skillServiceReplay, { online: false, holdTask: true });`);
+    await until(() => evaluate('typeof window.skillServiceReplay.releaseTask === "function"'),
+      "the task failure reply");
+    await click("walk-speed-zero");
+    await until(async () => !(await snapshot()).checkOriginal, "the speed change waiting for the task read");
+    await evaluate(`window.skillServiceReplay.releaseTask();
+      delete window.skillServiceReplay.releaseTask;`);
     await text("connection", "Unavailable");
+    await text("walk-task-state", "Task 101 · Active (last known)");
+    await text("walk-status", "Lost connection to Skill Runtime. Task 101 was last reported as Active.");
+    await until(async () => (await snapshot()).checkOriginal, "the discarded speed change");
     const running = await snapshot();
-    assert.deepEqual(running, { ...offline, motor: true, stop: true, cancel: true, checkOriginal: true });
-    const { writes, statuses, prepareStatuses } = await evaluate("window.skillServiceReplay");
+    assert.deepEqual(running, { ...offline, cancel: true, checkOriginal: true });
+    assert.ok(await evaluate("window.skillServiceReplay.taskStatuses.includes(503)"));
+    assert.equal(await evaluate('sessionStorage.getItem("onboard-walk-original")'), original);
+    // Hold the recovered record to prove that preflight alone does not refresh the task.
+    await evaluate(`Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      Object.assign(window.skillServiceReplay, { online: true, holdTask: true });`);
+    const taskReads = await evaluate("window.skillServiceReplay.taskStatuses.length");
+    await delay(1250);
+    assert.equal(await evaluate("window.skillServiceReplay.taskStatuses.length"), taskReads);
+    assert.equal((await snapshot()).service, "Unavailable");
+    await evaluate(`delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));`);
+    await text("connection", "Available");
+    await until(() => evaluate('typeof window.skillServiceReplay.releaseTask === "function"'),
+      "the same task's recovery reply");
+    await text("walk-task-state", "Task 101 · Active (last known)");
+    assert.equal((await snapshot()).stop, false);
+    await evaluate("window.skillServiceReplay.releaseTask()");
+    await text("walk-task-state", "Task 101 · Active");
+    await until(async () => (await snapshot()).stop, "the newly read active task and support");
+    const recovered = await snapshot();
+    assert.equal(recovered.motor, true);
+    assert.equal(recovered.start, false);
+    assert.equal(await evaluate('sessionStorage.getItem("onboard-walk-original")'), original);
+    const { writes, statuses, prepareStatuses, taskStatuses } = await evaluate("window.skillServiceReplay");
     assert.deepEqual(writes, ["/api/motion/prepare", "/api/motion/prepare", "/api/motion/submit"]);
     assert.deepEqual(prepareStatuses, [503, 200]);
     assert.deepEqual([...new Set(statuses)], [503, 200]);
-    assert.equal(statuses.at(-1), 503);
+    assert.equal(statuses.at(-1), 200);
+    assert.ok(taskStatuses.includes(429));
+    assert.equal(taskStatuses.at(-1), 200);
+    await evaluate("window.skillServiceReplay.holdSpeedPrepare = true");
+    await click("walk-speed-zero");
+    await until(() => evaluate('typeof window.skillServiceReplay.releaseSpeedPrepare === "function"'),
+      "the prepared speed reply");
+    await evaluate(`window.skillServiceReplay.online = false;
+      document.dispatchEvent(new Event("visibilitychange"));`);
+    await text("connection", "Unavailable");
+    await evaluate("window.skillServiceReplay.releaseSpeedPrepare()");
+    await until(async () => (await snapshot()).checkOriginal, "the discarded speed preparation");
+    const preparedWhileDisconnecting = await snapshot();
+    assert.deepEqual(preparedWhileDisconnecting, running);
+    assert.equal(await evaluate('sessionStorage.getItem("onboard-walk-original")'), original);
+    const finalWrites = await evaluate("window.skillServiceReplay.writes");
+    assert.deepEqual(finalWrites, [...writes, "/api/motion/start/prepare"]);
     await writeFile(join(evidence, "skill-availability.json"),
-      JSON.stringify({ offline, running, writes, statuses, prepareStatuses }, null, 2));
+      JSON.stringify({ offline, running, recovered, preparedWhileDisconnecting, original, writes, finalWrites,
+        statuses, prepareStatuses, taskStatuses }, null, 2));
   }
 
   async function verifyVoiceMonitor() {
@@ -478,8 +546,30 @@ try {
     await evaluate(`${field("voice-monitor")}.closest("details").open = true`);
     assert.equal(await pressed("voice-open", false), true);
     assert.equal(await pressed("voice-monitor", false), true);
+    const laptopCamera = await evaluate(`Boolean(${field("laptop-camera-toggle")})`);
+    if (laptopCamera) {
+      await press("laptop-camera-toggle");
+      await text("laptop-camera-status", "Preview on");
+      assert.equal(await evaluate(`${field("voice-camera-sharing")}.hidden`), true);
+      assert.deepEqual((await snapshot()).images, []);
+    }
+    await evaluate("voiceMonitorReplay.deny = true");
+    await press("voice-open");
+    await text("voice-status", "Microphone access was denied. Allow microphone access in your browser and select Voice again.");
+    const denial = await evaluate(`${field("voice-status")}.textContent`);
+    assert.equal(await pressed("voice-open", false), true);
+    assert.equal((await snapshot()).opens, 0);
+    await evaluate("voiceMonitorReplay.deny = false");
     await press("voice-open");
     await until(() => evaluate("voiceMonitorReplay.inputs.includes(1)"), "the first microphone turn");
+    if (laptopCamera) {
+      await until(() => evaluate(`!${field("voice-camera-sharing")}.hidden
+        && voiceMonitorReplay.images.some(item => item.picture)`), "a frame from the visible Assistant camera");
+      await press("laptop-camera-toggle");
+      await until(() => evaluate(`${field("voice-camera-sharing")}.hidden
+        && voiceMonitorReplay.images.at(-1)?.picture === false`), "camera sharing to clear while Voice stays on");
+      assert.equal(await pressed("voice-open", true), true);
+    }
     await evaluate("voiceMonitorReplay.complete = 1");
     await until(() => evaluate("voiceMonitorReplay.inputs.includes(2)"), "the next microphone turn while audio is muted");
     await text("voice-you", "Input 1");
@@ -515,13 +605,14 @@ try {
     assert.equal(await pressed("voice-open", true), true);
     await press("voice-monitor");
 
-    const { opens, playbacks, stopped, writes } = await snapshot();
+    const { opens, playbacks, stopped, writes, images } = await snapshot();
     assert.equal(opens, 4);
     assert.equal(playbacks, 2);
     assert.deepEqual(writes, ["/api/motion/prepare", "/api/motion/submit"]);
     await press("voice-open");
     await until(() => evaluate('voiceMonitorReplay.track.readyState === "ended"'), "the mic stopping with Voice");
-    await writeFile(join(evidence, "voice-monitor.json"), JSON.stringify({ opens, playbacks, stopped, writes }, null, 2));
+    await writeFile(join(evidence, "voice-monitor.json"),
+      JSON.stringify({ denial, opens, playbacks, stopped, writes, images }, null, 2));
     await checkNarrowLayout();
     await evaluate(`${field("assistant")}.scrollIntoView({ block: "center" })`);
     await screenshot("voice-monitor.png");
@@ -948,7 +1039,7 @@ try {
     await text("observation-boot", expected.boot);
     await text("observation-generation", expected.generation);
     await text("observation-time", expected.time);
-    assert.match(await evaluate(`${field("observation-joints")}.textContent`), /elbow · 0 rad/);
+    assert.match(await evaluate(`${field("observation-joints")}.textContent`), /elbow · 0\.000 rad/);
     const receiptText = `${field("observation-receipt")}.textContent`;
     await until(() => evaluate(`${receiptText} && JSON.parse(${receiptText}).operation.number ===
       ${JSON.stringify(expected.release)}`), "the observed original release number");
@@ -1360,6 +1451,8 @@ try {
     const ended = (index) => evaluate(`window.cameraStreams[${index}]?.getTracks()
       .every(track => track.readyState === "ended")`);
     await text("laptop-camera-preview-title", "Laptop camera");
+    assert.equal(await evaluate(`document.querySelector('[name="target"][value="robot"]').matches(":disabled")
+      && document.querySelector('[name="target"][value="robot"]').closest("label").hidden`), true);
     assert.ok(await cameraPressed(toggle, false));
     assert.equal(await evaluate(`${field(status)}.hidden`), true);
     assert.deepEqual(await evaluate("window.cameraRequests"), []);
@@ -1367,11 +1460,12 @@ try {
     assert.equal(await unconfigured(), true);
     assert.equal(await evaluate(`${video}.hidden && ${video}.srcObject === null`), true);
     await click(toggle);
-    await text(status, "Live");
+    await text(status, "Preview on");
     assert.ok(await cameraPressed(toggle, true));
     assert.equal(await unconfigured(), true);
     assert.deepEqual(await evaluate("window.cameraRequests"), [{ video: true, audio: false }]);
     assert.equal(await evaluate(`${video}.videoWidth > 0 && ${video}.srcObject.getAudioTracks().length === 0`), true);
+    assert.deepEqual(await evaluate("window.cameraAssistantWrites"), []);
 
     await checkAssistantCameraLayout(toggle);
 
@@ -1390,7 +1484,7 @@ try {
     assert.equal(await evaluate(`${field(status)}.hidden`), true);
     assert.equal(await evaluate(`${video}.hidden && ${video}.srcObject === null`), true);
     await click(toggle);
-    await text(status, "Live");
+    await text(status, "Preview on");
     await evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide"))');
     assert.equal(await ended(2), true);
 
@@ -1411,11 +1505,21 @@ try {
       assert.equal(await ended(4), true);
       await evaluate("window.deliverCameraPlayback(); window.deferCameraPlayback = false");
       await click(toggle);
-      await text(status, "Live");
+      await text(status, "Preview on");
       await click(toggle);
       assert.ok(await cameraPressed(toggle, false));
       assert.equal(await ended(5), true);
     }
+    await evaluate("window.denyCamera = true");
+    await click(toggle);
+    await text(status, "Camera access was denied. Allow camera access in your browser and select Camera again.");
+    assert.ok(await cameraPressed(toggle, false));
+    assert.deepEqual(await evaluate("window.cameraAssistantWrites"), []);
+    await writeFile(join(evidence, "local-camera.json"), JSON.stringify({
+      status: await evaluate(`${field(status)}.textContent`),
+      requests: await evaluate("window.cameraRequests"),
+      assistantWrites: await evaluate("window.cameraAssistantWrites"),
+    }, null, 2));
     console.log("Chrome verified local video only, the Assistant layout and preview cleanup.");
   }
 
@@ -1649,7 +1753,8 @@ try {
                   acquisition: released ? { handed_back: true } : null,
                   cancel: phase === "wrong-number" ? { number: "9", state: "confirmed" }
                     : phase === "older-read" ? null : firstPending
-                    ? { number: "4", state, accepted: phase === "pending" } : first,
+                    ? { number: "4", state, accepted: phase === "pending",
+                        returned_to_starting_stand: phase === "confirmed" && testReply === "auto-first-ack-lost" } : first,
                   cancel_retry: firstPending || phase === "awaiting-registration" ? null : { number: "5", state },
                   handback_recovery_status: canRecover ? "ready" : null, recover_execution: canRecover ? "1" : null,
                   after_cancel_release: canRecover ? phase === "unconfirmed" ? "5" : "4" : null },
@@ -1783,7 +1888,7 @@ try {
   if (scenario === "skill-availability") {
     await send("Page.addScriptToEvaluateOnNewDocument", { source: `
       const fetchConsole = window.fetch.bind(window);
-      window.skillServiceReplay = { online: false, statuses: [], writes: [], prepareStatuses: [] };
+      window.skillServiceReplay = { online: false, statuses: [], writes: [], prepareStatuses: [], taskStatuses: [] };
       const task = { task_id: 101, revision: 1, goal: "Walk", state: "Active", choices: [], executions: [1], next_step: 1 };
       const reply = body => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
       let skill;
@@ -1810,8 +1915,23 @@ try {
           skill = options.body;
           return reply({ original: [41, 56], request: [61, 63], manual: true, session: "fixture", heartbeat_ms: 60000 });
         }
-        if (path === "/api/motion/submit" || path === "/api/original/submission" || path === "/api/tasks/101") {
+        if (path === "/api/tasks/101") {
+          const response = !skillServiceReplay.online ? await fetchConsole(input, options)
+            : skillServiceReplay.taskBusy ? new Response("{}", { status: 429 }) : reply(task);
+          if (skillServiceReplay.holdTask) {
+            skillServiceReplay.holdTask = false;
+            await new Promise(resolve => { skillServiceReplay.releaseTask = resolve; });
+          }
+          skillServiceReplay.taskStatuses.push(response.status);
+          return response;
+        }
+        if (path === "/api/motion/submit" || path === "/api/original/submission") {
           return reply(task);
+        }
+        if (path === "/api/motion/start/prepare" && skillServiceReplay.holdSpeedPrepare) {
+          skillServiceReplay.holdSpeedPrepare = false;
+          await new Promise(resolve => { skillServiceReplay.releaseSpeedPrepare = resolve; });
+          return reply({ original: [141, 156], request: [161, 163] });
         }
         if (path === "/api/task-handbacks/101") {
           const axes = ["forward_m_per_s", "lateral_m_per_s", "yaw_rad_per_s"];
@@ -1833,10 +1953,11 @@ try {
       const start = AudioBufferSourceNode.prototype.start;
       const stop = AudioBufferSourceNode.prototype.stop;
       const Audio = window.AudioContext;
-      const replay = window.voiceMonitorReplay = { opens: 0, inputs: [], complete: 0, playbacks: 0, stopped: 0, writes: [] };
+      const replay = window.voiceMonitorReplay = { opens: 0, inputs: [], complete: 0, playbacks: 0, stopped: 0, writes: [], images: [] };
       navigator.mediaDevices.getUserMedia = async (options) => {
+        if (options.audio && replay.deny) throw new DOMException("Permission denied", "NotAllowedError");
         const stream = await getMedia(options);
-        replay.track = stream.getAudioTracks()[0];
+        if (options.audio) replay.track = stream.getAudioTracks()[0];
         return stream;
       };
       window.AudioContext = class extends Audio {
@@ -1861,6 +1982,11 @@ try {
       window.fetch = async (input, options) => {
         const path = new URL(input, location.href).pathname;
         if (path === "/api/preflight") return reply({ principal: "fixture", generation: 1 });
+        if (path === "/api/realtime/image") {
+          const { turn, jpeg } = JSON.parse(options.body);
+          replay.images.push({ turn, picture: jpeg !== null });
+          return reply({});
+        }
         if (path === "/api/realtime") {
           const { operation, turn } = JSON.parse(options.body);
           if (operation === "open") return reply({ state: "connecting", turn: String(++replay.opens) });
@@ -1892,8 +2018,15 @@ try {
       const getCamera = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       window.cameraRequests = [];
       window.cameraStreams = [];
+      window.cameraAssistantWrites = [];
+      const fetchConsole = window.fetch;
+      window.fetch = function (path, options) {
+        if (path === "/api/realtime/image" && options?.method === "POST") cameraAssistantWrites.push(path);
+        return fetchConsole.apply(this, arguments);
+      };
       navigator.mediaDevices.getUserMedia = async (constraints) => {
         window.cameraRequests.push(constraints);
+        if (window.denyCamera) throw new DOMException("Permission denied", "NotAllowedError");
         const stream = await getCamera(constraints);
         window.cameraStreams.push(stream);
         if (window.deferCamera) await new Promise(resolve => { window.deliverCamera = resolve; });
@@ -1978,7 +2111,8 @@ try {
       };
     ` });
   }
-  if (checksControl || checksJog || checksGimbal || checksManualMotion || scenario === "teaching-workflow") {
+  if (checksControl || checksJog || checksGimbal || checksManualMotion
+      || ["skill-availability", "teaching-workflow"].includes(scenario)) {
     await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   }
   await send("Emulation.setDeviceMetricsOverride", {

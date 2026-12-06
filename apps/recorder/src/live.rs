@@ -35,6 +35,9 @@ pub fn inspect(socket: &Path, timeout: Duration) -> Result<()> {
             | Observation::BodyFeedback {
                 sample: Some(_), ..
             }
+            | Observation::StandbyFeedback {
+                sample: Some(_), ..
+            }
             | Observation::TeachingFeedback { .. } => {
                 feedback += 1;
             }
@@ -45,7 +48,8 @@ pub fn inspect(socket: &Path, timeout: Duration) -> Result<()> {
                 )?;
             }
             Observation::Receipt { .. } => receipts += 1,
-            Observation::BodyFeedback { sample: None, .. } => {}
+            Observation::BodyFeedback { sample: None, .. }
+            | Observation::StandbyFeedback { sample: None, .. } => {}
             Observation::Started { .. } => unreachable!("Verified observation event"),
         }
         last_sequence = Some(event.sequence);

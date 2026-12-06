@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use onboard_robot_control_sdk::{
     BodyFeedbackSample, Deadline, GimbalPitchReference, Observation, Outcome, Request,
-    RequestFrame, read_observation, read_outcome,
+    RequestFrame, StandbyFeedbackSample, read_observation, read_outcome,
 };
 use serde_json::Value;
 
@@ -250,6 +250,25 @@ pub fn body_feedback_stamp<'a>(
     Ok(Some(&sample.last_observed_at))
 }
 
+/// Validate the source timestamps of a standby sample without changing recorded time.
+pub fn standby_feedback_stamp<'a>(
+    boot: &str,
+    sample: Option<&'a StandbyFeedbackSample>,
+) -> Result<Option<&'a Deadline>> {
+    let Some(sample) = sample else {
+        return Ok(None);
+    };
+    ensure!(
+        sample.started_at.boot == boot
+            && sample.finished_at.boot == boot
+            && sample.valid_until.boot == boot
+            && sample.started_at.ns <= sample.finished_at.ns
+            && sample.finished_at.ns < sample.valid_until.ns,
+        "Standby feedback does not match the observation source"
+    );
+    Ok(Some(&sample.finished_at))
+}
+
 impl Watch<'_> {
     pub fn started(&self) -> &LiveStart {
         &self.started
@@ -322,6 +341,20 @@ impl Watch<'_> {
                 (
                     *sequence,
                     body_feedback_stamp(&clock.boot, sample.as_ref())?,
+                )
+            }
+            Observation::StandbyFeedback {
+                sequence,
+                binding: actual,
+                sample,
+            } => {
+                ensure!(
+                    actual == binding,
+                    "Standby feedback does not match the observation source"
+                );
+                (
+                    *sequence,
+                    standby_feedback_stamp(&clock.boot, sample.as_ref())?,
                 )
             }
             Observation::TeachingFeedback {

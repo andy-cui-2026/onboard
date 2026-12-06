@@ -33,9 +33,13 @@ else
     trap 'rm -rf -- "$output"' EXIT
 fi
 if [[ -n ${M3_TASK_RUNTIME:-} || -n ${M3_TASK_FIXTURE_WASM:-} ]]; then
-    task_api=(../build/inputs/onboard-task-api-*.crate)
-    execution_sdk=(../build/inputs/onboard-skill-execution-sdk-*.crate)
-    [[ ${#task_api[@]} == 1 && ${#execution_sdk[@]} == 1 ]]
+    shopt -s nullglob
+    task_api=("$ONBOARD_SDK_DIR"/onboard-task-api-*.crate)
+    execution_sdk=("$ONBOARD_SDK_DIR"/onboard-skill-execution-sdk-*.crate)
+    if [[ ${#task_api[@]} != 1 || ${#execution_sdk[@]} != 1 ]]; then
+        echo "Expected one Task API and one Skill Execution SDK archive in ONBOARD_SDK_DIR" >&2
+        exit 1
+    fi
     tests/sdk-consumer.sh "${task_api[0]}" "$M3_TASK_RUNTIME" "$M3_TASK_FIXTURE_WASM" "$output/task-api"
     tests/task-client.sh "${execution_sdk[0]}" "$M3_TASK_RUNTIME" "$M3_TASK_FIXTURE_WASM" "$output/task"
 else

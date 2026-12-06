@@ -18,6 +18,13 @@ import tomllib
 MAX_GLIBC = (2, 34)
 
 
+def release_sdk_dir():
+    location = os.environ.get("ONBOARD_SDK_DIR")
+    if not location or not Path(location).is_absolute():
+        raise ValueError("Set ONBOARD_SDK_DIR to the absolute path of the release SDK directory")
+    return Path(location)
+
+
 def sha256_file(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()

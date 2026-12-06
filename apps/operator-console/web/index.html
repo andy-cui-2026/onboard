@@ -10,7 +10,7 @@ SPDX-License-Identifier: GPL-3.0-only
   <meta name="media-origin" content="<!-- media-origin -->">
   <meta name="recorder-origin" content="<!-- recorder-origin -->">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Onboard Operator Console</title>
+  <title>Onboard Web Console</title>
   <link rel="stylesheet" href="/console.css">
   <script src="/console.js" defer></script>
   <script src="/voice.js" defer></script>
@@ -21,7 +21,7 @@ SPDX-License-Identifier: GPL-3.0-only
     <div class="frame brand">
       <div class="brand-title">
         <span class="wordmark">Onboard</span>
-        <h1>Operator Console</h1>
+        <h1>Web Console</h1>
       </div>
       <div class="connection-bar">
         <span class="backend"><!-- backend --></span>
@@ -32,7 +32,7 @@ SPDX-License-Identifier: GPL-3.0-only
           <form id="target-form">
             <fieldset class="target-options">
               <legend>Target</legend>
-              <label><input type="radio" name="target" value="robot" required> Real robot</label>
+              <label <!-- robot-target-hidden -->><input type="radio" name="target" value="robot" <!-- robot-target-disabled -->> Real robot</label>
               <label><input type="radio" name="target" value="simulation"> Local MuJoCo</label>
             </fieldset>
             <div id="target-robot" hidden>
@@ -43,7 +43,7 @@ SPDX-License-Identifier: GPL-3.0-only
             <div id="target-simulation" hidden>
               <label for="target-port">Local Console port</label>
               <input id="target-port" type="number" inputmode="numeric" min="1" max="65535" step="1" aria-describedby="simulation-target-help" disabled>
-              <p id="simulation-target-help">Use the port printed by your local launcher. <a href="https://github.com/mimicverse/onboard/blob/main/apps/README.md#open-a-local-simulation" target="_blank" rel="noreferrer">Set up local MuJoCo</a></p>
+              <p id="simulation-target-help">Use the port printed by your local launcher. <a href="https://github.com/mimicverse/onboard/releases/latest" target="_blank" rel="noreferrer">Onboard releases</a></p>
             </div>
             <button id="target-switch" type="submit" disabled>Switch target</button>
             <p id="target-message" role="status"></p>
@@ -81,7 +81,7 @@ SPDX-License-Identifier: GPL-3.0-only
       <summary>Run history</summary>
       <form id="lookup">
         <div class="lookup-row">
-          <label id="task-field" for="task-id">Run ID
+          <label id="task-field" for="task-id">Task ID
             <input id="task-id" type="text" autocomplete="off" inputmode="numeric" pattern="[1-9][0-9]*" required>
           </label>
           <button id="find" type="submit">Look up</button>
@@ -90,7 +90,7 @@ SPDX-License-Identifier: GPL-3.0-only
           <summary>Look up an original request</summary>
           <label for="lookup-mode">Request type</label>
           <select id="lookup-mode">
-            <option value="task">Run ID</option>
+            <option value="task">Task ID</option>
             <option value="submission">Original submission ID</option>
             <option value="amendment">Original amendment ID</option>
           </select>
@@ -112,9 +112,12 @@ SPDX-License-Identifier: GPL-3.0-only
           <div><dt>Task ID</dt><dd id="result-id"></dd></div>
           <div><dt>Revision</dt><dd id="revision"></dd></div>
           <div><dt>State</dt><dd id="task-state"></dd></div>
-          <div id="execution-field"><dt>Executions</dt><dd id="executions"></dd></div>
+          <div id="execution-field"><dt>Execution IDs</dt><dd id="executions"></dd></div>
         </dl>
-        <p id="reason" hidden></p>
+        <details id="task-diagnostic" class="panel-details" hidden>
+          <summary>Technical details</summary>
+          <p id="reason"></p>
+        </details>
         <section id="pending-choices" class="history-choices" aria-labelledby="choices-title" hidden>
           <h3 id="choices-title">Pending choices</h3>
           <div id="choice-list"></div>

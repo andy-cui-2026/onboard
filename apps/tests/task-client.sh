@@ -55,6 +55,20 @@ build_binary() (
 )
 
 build_binary console console-dependencies.txt
+console_check=("$output/onboard-console" check-config 127.0.0.1:0 1000 --http-workers 3)
+printf '<robot name="fixture"/>\n' > "$work/robot.urdf"
+touch "$work/robot.stl"
+cat > "$work/preview.json" <<'JSON'
+{"urdf":"robot.urdf","meshes":["robot.stl"],"binding":"fixture","joints":{}}
+JSON
+"${console_check[@]}" > "$output/preview-unconfigured.json"
+"${console_check[@]}" --robot-preview "$work/preview.json" > "$output/preview-configured.json"
+if "${console_check[@]}" --robot-preview "$work/robot.urdf" > "$output/preview-rejected.json" 2> "$output/preview-rejected.stderr"; then
+    echo 'Console qualification accepted a URDF as its preview manifest' >&2
+    exit 1
+fi
+grep -Fq 'Read installed robot preview manifest' "$output/preview-rejected.stderr"
+
 cat > "$work/task-only-motion.json" <<'JSON'
 [
   {

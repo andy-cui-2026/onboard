@@ -674,6 +674,20 @@ impl Target {
     fn services(&self, inputs: &InstallInputs) -> Result<Services> {
         use clap::Parser;
 
+        let fleet = inputs
+            .providers
+            .get(CONTROL)
+            .and_then(ProviderLaunch::config)
+            .context("missing managed Fleet configuration")?;
+        let fleet: serde_json::Value = serde_json::from_slice(fleet)?;
+        ensure!(
+            fleet
+                .pointer("/control/observation_only")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true),
+            "policy deployment requires a writable Fleet configuration"
+        );
+
         let package = &inputs.manifest.release.board_runtime;
         let installer = package
             .artifact("onboard")

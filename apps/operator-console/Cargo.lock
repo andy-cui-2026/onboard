@@ -192,7 +192,7 @@ dependencies = [
 name = "onboard-hardware-sdk"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43ee8cef99f15a2bb5ae7d99a5bd1ea529953c5da863e46f28efb50d74ef758f"
+checksum = "8f4a4f2d38357a4125fef041bd108869561b29086ede2a61865fa5ab5e0fd3f6"
 
 [[package]]
 name = "onboard-operator-client"
@@ -217,7 +217,7 @@ dependencies = [
 name = "onboard-robot-control-sdk"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3"
+checksum = "1085108199c2bef603ee80bc23605e7e0c5ce7ba92141e0e786ccaea2d835843"
 dependencies = [
  "rustix",
  "serde",

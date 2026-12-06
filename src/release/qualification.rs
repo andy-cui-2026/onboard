@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::process::{PROBE_TIMEOUT, probe_output};
 use super::*;
 use crate::contract::{
-    ATTITUDE, ATTITUDE_PROFILE, BoardApplication, MediaProvider, REALTIME_RELAY_WIRE,
+    ATTITUDE, ATTITUDE_PROFILE, BoardApplication, FLEET_CONTROL, MediaProvider, REALTIME_RELAY_WIRE,
 };
 
 #[derive(Deserialize)]
@@ -23,6 +23,7 @@ struct Configuration {
     config_sha256: String,
     control_skill_endpoint_requirements: Vec<Requirement>,
     control_skill_endpoint_offers: Vec<Endpoint>,
+    fleet_observation_only: Option<bool>,
     s2_bridge_requirements: Option<Vec<S2Bridge>>,
     motion_qualification: Option<MotionQualification>,
     task_api: Option<TaskEndpoint>,
@@ -404,10 +405,13 @@ pub(super) fn validate(root: &Path, inputs: &InstallInputs) -> Result<()> {
             ConfigCheck::Control(&claims),
             PROBE_TIMEOUT,
         )?;
-        let Endpoint {
+        let Some(Endpoint {
             socket_path,
             connections,
-        } = control_offer(report, &artifact.id)?;
+        }) = control_offer(report, &artifact.id)?
+        else {
+            continue;
+        };
         ensure!(
             available
                 .insert(socket_path.clone(), (&artifact.id, connections))
@@ -438,13 +442,26 @@ pub(super) fn validate(root: &Path, inputs: &InstallInputs) -> Result<()> {
     Ok(())
 }
 
-fn control_offer(report: Configuration, id: &str) -> Result<Endpoint> {
+fn control_offer(report: Configuration, id: &str) -> Result<Option<Endpoint>> {
     ensure!(
         report.control_skill_endpoint_requirements.is_empty()
             && report.s2_bridge_requirements.is_none()
             && report.motion_qualification.is_none(),
         "Board Control {id:?} reported a Skill Runtime requirement"
     );
+    if let Some(observation_only) = report.fleet_observation_only {
+        ensure!(
+            id == FLEET_CONTROL,
+            "only Fleet Control can report observation-only qualification"
+        );
+        if observation_only {
+            ensure!(
+                report.control_skill_endpoint_offers.is_empty() && report.task_api.is_none(),
+                "observation-only Fleet Control reported a control or Task endpoint"
+            );
+            return Ok(None);
+        }
+    }
     let [offer] = report
         .control_skill_endpoint_offers
         .try_into()
@@ -452,7 +469,7 @@ fn control_offer(report: Configuration, id: &str) -> Result<Endpoint> {
         .with_context(|| {
             format!("Board Control {id:?} must report one dedicated Skill endpoint")
         })?;
-    Ok(offer)
+    Ok(Some(offer))
 }
 
 fn check_config(
@@ -484,6 +501,11 @@ fn skill_report(
         ConfigCheck::Provider,
         timeout,
     )?;
+    ensure!(
+        report.fleet_observation_only.is_none(),
+        "Skill Runtime {:?} reported Fleet observation-only qualification",
+        artifact.id
+    );
     if let Some(task) = &report.task_api {
         ensure!(
             task.socket_path.is_absolute(),
@@ -1027,4 +1049,43 @@ fn checked(id: &str, output: Output) -> Result<Vec<u8>> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::GIMBAL_CONTROL;
+
+    fn control_report(offers: Value, observation_only: Option<bool>) -> Configuration {
+        let mut report = json!({
+            "config_sha256": "unused",
+            "control_skill_endpoint_requirements": [],
+            "control_skill_endpoint_offers": offers,
+        });
+        if let Some(observation_only) = observation_only {
+            report["fleet_observation_only"] = json!(observation_only);
+        }
+        serde_json::from_value(report).unwrap()
+    }
+
+    #[test]
+    fn only_explicit_observation_only_fleet_can_omit_its_skill_endpoint() -> Result<()> {
+        assert!(control_offer(control_report(json!([]), Some(true)), FLEET_CONTROL)?.is_none());
+        assert!(control_offer(control_report(json!([]), None), FLEET_CONTROL).is_err());
+        assert!(control_offer(control_report(json!([]), Some(false)), FLEET_CONTROL).is_err());
+        assert!(control_offer(control_report(json!([]), Some(true)), GIMBAL_CONTROL).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_writable_control_registers_a_skill_endpoint() -> Result<()> {
+        let offers = json!([{"socket_path": "/run/skill.sock", "connections": 2}]);
+        assert!(control_offer(control_report(offers.clone(), Some(true)), FLEET_CONTROL).is_err());
+        for role in [FLEET_CONTROL, GIMBAL_CONTROL] {
+            let offer = control_offer(control_report(offers.clone(), None), role)?.unwrap();
+            assert_eq!(offer.socket_path, Path::new("/run/skill.sock"));
+            assert_eq!(offer.connections.get(), 2);
+        }
+        Ok(())
+    }
 }

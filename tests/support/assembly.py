@@ -130,12 +130,14 @@ def setup(work, board_onboard, source_commit, *, fixture=FIXTURE):
             )
             components.append({"asset": task_api.name, "build": digest})
             dependencies.append(digest)
-        package = folder / (f"onboard-{layer}-sdk-0.1.0.crate" if components else f"{layer}-sdk-fixture.tar")
+        if layer == "hardware-interface":
+            package = folder / "onboard-hardware-sdk-0.1.0.crate"
+            source = {"cargo_package": "onboard-hardware-sdk", "repository": None, "source_commit": None}
+        else:
+            package = folder / (f"onboard-{layer}-sdk-0.1.0.crate" if components else f"{layer}-sdk-fixture.tar")
+            source = {"repository": f"mimicverse/onboard-{layer}", "source_commit": "c" * 40}
         package.write_text(f"{layer} SDK fixture\n")
-        digest = record_build(
-            records, package, repository=f"mimicverse/onboard-{layer}", source_commit="c" * 40,
-            sdk_inputs=dependencies, version="0.1.0",
-        )
+        digest = record_build(records, package, sdk_inputs=dependencies, version="0.1.0", **source)
         lock["sdks"][layer.replace("-", "_")] = [{"asset": package.name, "build": digest}, *components]
     inputs = work / "inputs"
     inputs.mkdir()

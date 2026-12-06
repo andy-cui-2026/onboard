@@ -56,6 +56,7 @@ SPDX-License-Identifier: GPL-3.0-only
   const one = [1, 1, 1];
   const axisX = [1, 0, 0], axisY = [0, 1, 0], axisZ = [0, 0, 1];
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const unitCylinder = Symbol("unit cylinder");
 
   function multiply(a, b) {
     return b.map((_, i) => {
@@ -134,18 +135,28 @@ SPDX-License-Identifier: GPL-3.0-only
       assert(name && !links.has(name), "Duplicate or unnamed URDF link");
       const visuals = direct(item, "visual").map((visual) => {
         const geometry = direct(visual, "geometry")[0];
-        const mesh = geometry && direct(geometry, "mesh")[0];
-        const filename = mesh?.getAttribute("filename");
-        assert(filename, "Robot preview expects STL visual meshes");
-        const url = new URL(filename, urdfUrl);
-        assert(!url.search && !url.hash && files.has(url.href),
-          "URDF mesh is outside the paired assets");
+        assert(geometry?.children.length === 1, "Invalid URDF visual geometry");
+        const shape = geometry.firstElementChild;
         const material = direct(visual, "material")[0];
         const color = field(material && direct(material, "color")[0], "rgba",
           materials.get(material?.getAttribute("name")) ?? [0.64, 0.76, 0.80, 1]);
-        const sizing = field(mesh, "scale", one);
+        const transform = origin(visual);
+        if (shape.localName === "cylinder") {
+          const radius = Number(shape.getAttribute("radius"));
+          const length = Number(shape.getAttribute("length"));
+          assert([radius, length].every((size) => Number.isFinite(size) && size > 0),
+            "Invalid URDF cylinder dimensions");
+          return { source: unitCylinder, transform: multiply(transform, scale([radius, radius, length])), color };
+        }
+        assert(shape.localName === "mesh", "Unsupported URDF visual geometry");
+        const filename = shape.getAttribute("filename");
+        assert(filename, "URDF visual mesh has no filename");
+        const url = new URL(filename, urdfUrl);
+        assert(!url.search && !url.hash && files.has(url.href),
+          "URDF mesh is outside the paired assets");
+        const sizing = field(shape, "scale", one);
         assert(sizing.every((size) => size > 0), "Invalid mesh scale");
-        return { path: url.href, transform: multiply(origin(visual), scale(sizing)), color };
+        return { source: url.href, transform: multiply(transform, scale(sizing)), color };
       });
       links.set(name, { visuals, children: [] });
     }
@@ -213,11 +224,42 @@ SPDX-License-Identifier: GPL-3.0-only
         }
       }
     }
+    return uploadGeometry(gl, vertices, box(min, max));
+  }
+
+  function cylinderBuffer(gl) {
+    const segments = 32;
+    const vertices = [];
+    const bottom = -0.5, top = 0.5;
+    const down = [0, 0, -1];
+    const vertex = ([x, y], z, normal) => vertices.push(x, y, z, ...normal);
+    for (let index = 0; index < segments; index++) {
+      const angle = index * 2 * Math.PI / segments;
+      const next = ((index + 1) % segments) * 2 * Math.PI / segments;
+      const a = [Math.cos(angle), Math.sin(angle), 0];
+      const b = [Math.cos(next), Math.sin(next), 0];
+      vertex(a, bottom, a);
+      vertex(b, bottom, b);
+      vertex(b, top, b);
+      vertex(a, bottom, a);
+      vertex(b, top, b);
+      vertex(a, top, a);
+      vertex(zero, bottom, down);
+      vertex(b, bottom, down);
+      vertex(a, bottom, down);
+      vertex(zero, top, axisZ);
+      vertex(a, top, axisZ);
+      vertex(b, top, axisZ);
+    }
+    return uploadGeometry(gl, new Float32Array(vertices), box([-1, -1, bottom], [1, 1, top]));
+  }
+
+  function uploadGeometry(gl, vertices, bounds) {
     const buffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-    assert(gl.getError() === gl.NO_ERROR, "Could not upload model mesh");
-    return { buffer, vertices: count * 3, ...box(min, max) };
+    assert(gl.getError() === gl.NO_ERROR, "Could not upload model geometry");
+    return { buffer, vertices: vertices.length / 6, ...bounds };
   }
 
   function makeProgram(gl) {
@@ -260,13 +302,18 @@ SPDX-License-Identifier: GPL-3.0-only
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false });
     assert(gl, "WebGL 2 is unavailable");
     const robot = await loadRobot();
-    const paths = new Set([...robot.links.values()].flatMap(({ visuals }) => visuals.map(({ path }) => path)));
-    const meshes = new Map();
-    for (const path of paths) meshes.set(path, meshBuffer(gl, await load(path, (response) => response.arrayBuffer())));
+    const sources = new Set([...robot.links.values()].flatMap(({ visuals }) => visuals.map(({ source }) => source)));
+    const geometry = new Map();
+    for (const source of sources) {
+      const buffer = source === unitCylinder
+        ? cylinderBuffer(gl)
+        : meshBuffer(gl, await load(source, (response) => response.arrayBuffer()));
+      geometry.set(source, buffer);
+    }
     function measure(positions, rootTransform) {
       const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-      robot.draw(positions, rootTransform, ({ path }, model) => {
-        const mesh = meshes.get(path);
+      robot.draw(positions, rootTransform, ({ source }, model) => {
+        const mesh = geometry.get(source);
         point(model, mesh.center).forEach((center, axis) => {
           const half = projectedHalf(model, mesh.half, axis);
           min[axis] = Math.min(min[axis], center - half);
@@ -307,8 +354,8 @@ SPDX-License-Identifier: GPL-3.0-only
         translation(bounds.center.map(value => -value)),
       ].reduce(multiply);
       gl.uniformMatrix4fv(uniforms.view, false, view);
-      robot.draw(positions, rootTransform, ({ path, color }, model, owner) => {
-        const mesh = meshes.get(path);
+      robot.draw(positions, rootTransform, ({ source, color }, model, owner) => {
+        const mesh = geometry.get(source);
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
         gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
         gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);

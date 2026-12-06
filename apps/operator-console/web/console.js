@@ -155,6 +155,7 @@ async function call(path, options = {}) {
     }
     return item;
   });
+  if (consoleChanged) throw Error("The Console restarted. Reload this tab to continue.");
   return { status: response.status, headers: response.headers, value };
 }
 
@@ -291,7 +292,7 @@ function showTask(value, kind) {
   element("executions").textContent = value.executions?.join(", ") || "—";
   element("execution-field").hidden = !value.executions;
   element("reason").textContent = value.reason ?? "";
-  element("reason").hidden = !value.reason;
+  element("task-diagnostic").hidden = !value.reason;
   showChoices(element("pending-choices"), value);
   selectHandback(value);
   element("lookup-result").hidden = false;
@@ -317,8 +318,15 @@ function recoveryText(receipt) {
   return [`Recovery release ${receipt.number} · ${state}`, receipt.evidence].filter(Boolean).join(" · ");
 }
 
+const startingStandConfirmed = "Returned to the starting stand.";
+
+function returnedToStand(receipt) {
+  return receipt?.state === "confirmed" && receipt.returned_to_starting_stand === true;
+}
+
 function cancellationText(receipt, label = "Explicit cancellation") {
-  return [`${label} ${receipt.number} · ${receipt.state}`, receipt.evidence].filter(Boolean).join(" · ");
+  return [`${label} ${receipt.number} · ${receipt.state}`, returnedToStand(receipt) && startingStandConfirmed,
+    receipt.evidence].filter(Boolean).join(" · ");
 }
 
 async function earlierCancellationReceipts(task, execution) {
@@ -377,8 +385,10 @@ function recoveryStatusText(execution) {
   }
 }
 
-function readHandback(id) {
+function readHandback(id, fresh = false) {
   const key = id;
+  const pending = pendingHandbacks.get(key);
+  if (fresh && pending) return pending.catch(() => undefined).then(() => readHandback(id, true));
   if (!pendingHandbacks.has(key)) {
     const request = call(`/api/task-handbacks/${encodeURIComponent(id)}`, {
       signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
@@ -496,6 +506,7 @@ if (element("walk-actions")) {
   const recover = element("walk-recover");
   const retry = element("walk-retry");
   const taskState = element("walk-task-state");
+  const taskReason = element("walk-task-reason");
   const status = element("walk-status");
   const diagnostic = element("walk-diagnostic");
   const handback = element("walk-handback");
@@ -508,6 +519,7 @@ if (element("walk-actions")) {
     && ["submit", "withdraw"].includes(saved.action);
   let checked = !original || settledOriginal(original);
   let walkTask;
+  let taskReadEpoch;
   let submissionReceipt;
   let busy = false;
   let withdrawing = false;
@@ -516,6 +528,7 @@ if (element("walk-actions")) {
   let taskRefreshRequest;
   let motionHandbackRequest;
   let pendingCancelRefresh;
+  let previousWorld;
   let manualActions = new Set();
   let lease;
   let support;
@@ -527,10 +540,17 @@ if (element("walk-actions")) {
   const stageStatus = element("walk-stage");
   const skillName = (id) => [...action.options].find(option => option.value === id)?.text ?? id;
   const runEnded = (state) => ["Succeeded", "Interrupted", "TimedOut"].includes(state);
+  const taskStateUnconfirmed = () => walkTask?.state === "Active"
+    && (taskReadEpoch !== runtimeFailure || !skillServiceAvailable());
   const executionEnded = (state) => ["Finished", "Failed", "Interrupted", "Cancelled", "TimedOut"].includes(state);
   const withdrawalRequested = (saved) => saved?.action === "cancel" || saved?.action === "withdraw";
   const stopPending = () => withdrawalRequested(original) && original.pending;
   const manualCancellationPending = () => original?.manual && original.action === "cancel" && original.pending;
+  const previousWorldRun = () => previousWorld?.original === original?.original ? previousWorld : undefined;
+  const canStartAfterCancellation = () => {
+    const previous = previousWorldRun();
+    return previous?.canStart === true && previous.runtimeFailure === runtimeFailure;
+  };
   const isAcceptedCancellation = (cancel) => cancel?.accepted === true && cancel.state === "pending"
     && decimalId(cancel.number) && cancel.number !== "0";
   const acceptedCancellationPending = () => manualCancellationPending() && linkedRun(walkTask)
@@ -569,7 +589,7 @@ if (element("walk-actions")) {
     const adopted = adoption?.commanded_velocity;
     if (consoleChanged || !lease || !original?.manual || !original.original || original.pending || original.action !== "submit"
         || (original.manualStart?.pending && !original.manualStart.velocity)
-        || walkTask?.state !== "Active" || !support?.mode || !decimalId(support.grant)
+        || walkTask?.state !== "Active" || taskStateUnconfirmed() || !support?.mode || !decimalId(support.grant)
         || !decimalId(support.device_generation) || !["Walking", "Supporting"].includes(support.phase)
         || !decimalId(adoption?.number) || !decimalId(adoption.transaction?.request)
         || adoption.transaction.generation !== support.device_generation
@@ -810,6 +830,7 @@ if (element("walk-actions")) {
   async function readSupport(selected) {
     if (!original?.manual || selected.state !== "Active" || !selected.executions?.length) return;
     const owned = lease;
+    const failure = runtimeFailure;
     const execution = selected.executions[0];
     let action;
     try {
@@ -820,7 +841,7 @@ if (element("walk-actions")) {
     } catch {
       // Unavailable feedback is neither support nor a device denial.
     }
-    if (walkTask !== selected || owned !== lease) return;
+    if (walkTask !== selected || owned !== lease || failure !== runtimeFailure || taskStateUnconfirmed()) return;
     deviceFeedback = action;
     support = action?.release_recorded ? undefined : action?.locomotion;
     if (action?.status === "Acquisition denied" || action?.release_recorded) {
@@ -846,6 +867,10 @@ if (element("walk-actions")) {
 
   function runSummary() {
     if (withdrawing) return "Cancelling skill…";
+    if (taskStateUnconfirmed()) {
+      const condition = skillServiceAvailable() ? "Could not refresh the task." : "Lost connection to Skill Runtime.";
+      return `${condition} Task ${walkTask.task_id} was last reported as ${walkTask.state}.`;
+    }
     if (acceptedCancellationPending()) return "Cancellation in progress.";
     const unconfirmedStop = stopPending() && runEnded(walkTask?.state);
     if (message && !unconfirmedStop) return message;
@@ -894,11 +919,12 @@ if (element("walk-actions")) {
       ? (handback.dataset.state === "confirmed" && !retryRelease.hidden
         ? "Cancellation is unconfirmed. Retry device release in Run details."
         : "Cancellation is unconfirmed. Check the original request in Run details.") : "";
-    return [result, release, request].filter(Boolean).join(" ");
+    return [result, release, handback.dataset.returnedToStand === "true" && startingStandConfirmed, request].filter(Boolean).join(" ");
   }
 
   updateWalkActions = () => {
-    const pending = original?.pending;
+    const previous = previousWorldRun();
+    const pending = previous ? !canStartAfterCancellation() : original?.pending;
     const active = walkTask?.state === "Active";
     const canCancelReleased = original?.manual && ["submit", "withdraw"].includes(original.action)
       && linkedRun(walkTask) && runEnded(walkTask.state);
@@ -906,31 +932,86 @@ if (element("walk-actions")) {
     start.disabled = action.disabled || Boolean(lease) || !skillServiceAvailable();
     command.disabled = sendCommand.disabled = busy || withdrawing || !checked || Boolean(pending) || active
       || Boolean(lease) || !action.options.length || !skillServiceAvailable();
-    stop.disabled = withdrawing || acceptedCancellationPending() || (preparing ? preparing.cancelled
+    stop.disabled = (Boolean(previous) && !preparing) || withdrawing || acceptedCancellationPending() || (preparing ? preparing.cancelled
       : !original || (checked && !active && !pending && !canCancelReleased));
     stop.hidden = !active && !pending && !preparing && !withdrawing && stop.disabled;
     checkHandback.disabled = busy || withdrawing;
     retryRelease.disabled = busy || withdrawing || !original?.original;
     taskState.hidden = !walkTask;
     if (!walkTask) handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
-    taskState.textContent = walkTask ? [`Task ${walkTask.task_id} · ${walkTask.state}`, walkTask.reason].filter(Boolean).join(" · ") : "";
+    taskState.textContent = walkTask
+      ? `Task ${walkTask.task_id} · ${walkTask.state}${taskStateUnconfirmed() ? " (last known)" : ""}` : "";
+    taskReason.textContent = walkTask?.reason ?? "";
+    taskReason.hidden = !walkTask?.reason;
     const summary = runSummary();
     if (status.textContent !== summary) status.textContent = summary;
     status.hidden = !summary;
     const voiceTicket = voiceFeedback && voiceFeedback.original === original?.original ? voiceFeedback.ticket : original?.turn;
     if (voiceTicket) showVoiceExecution?.(voiceTicket, taskState.textContent, summary);
     recover.disabled = busy || sendingSpeed || withdrawing || !original;
-    retry.disabled = busy || sendingSpeed || withdrawing || acceptedCancellationPending()
+    retry.disabled = Boolean(previous) || busy || sendingSpeed || withdrawing || acceptedCancellationPending()
       || (original?.manual && !lease && !withdrawalRequested(original));
+    if (previous) retry.hidden = true;
     renderSpeed();
   };
 
-  const retain = (value) => {
-    if (!value.instance && value.original && value.original !== original?.original) value.instance = consoleInstance;
+  const storeOriginal = (value) => {
+    const history = original?.previousCancellations;
     sessionStorage.setItem(storage, JSON.stringify(value));
     original = value;
+    if (value.previousCancellations !== history) showPreviousCancellations();
     showStageHistory();
   };
+
+  const retain = (value) => {
+    const history = original?.previousCancellations ?? [];
+    const previous = previousWorldRun();
+    if (previous && value.original !== previous.original) {
+      const { original, taskId, revision, execution, cancel, cancelRetry } = previous;
+      value.previousCancellations = [...history, { original, taskId, revision, execution, cancel, cancelRetry }];
+    } else if (history.length) value.previousCancellations = history;
+    if (!value.instance && value.original && value.original !== original?.original) value.instance = consoleInstance;
+    storeOriginal(value);
+  };
+
+  function showPreviousCancellations() {
+    const list = element("walk-previous-cancellations");
+    list.replaceChildren(...(original?.previousCancellations ?? []).map((saved) => {
+      const { taskId, revision, execution, cancel, cancelRetry } = saved;
+      const row = document.createElement("li");
+      row.textContent = `Previous simulation · Task ${taskId} · Execution ${execution}`;
+      for (const [receipt, label] of [[cancel, "Explicit cancellation"], [cancelRetry, "Cancellation retry"]]) {
+        if (!receipt) continue;
+        const outcome = document.createElement("div");
+        outcome.textContent = cancellationText(receipt, label);
+        const check = document.createElement("button");
+        check.type = "button";
+        check.className = "secondary";
+        check.textContent = `Check cancellation ${receipt.number}`;
+        check.addEventListener("click", async () => {
+          check.disabled = true;
+          try {
+            const original = await lookupOriginal(saved.original);
+            if (original.status !== 200 || original.value.task_id !== taskId || original.value.revision !== revision
+                || !original.value.executions?.includes(execution)) throw Error();
+            const path = [taskId, "cancel-release", execution, receipt.number].map(encodeURIComponent).join("/");
+            const result = await call(`/api/task-handbacks/${path}`, {
+              signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
+            });
+            if (result.status !== 200 || result.value?.number !== receipt.number) throw Error();
+            outcome.textContent = cancellationText(result.value, label);
+          } catch {
+            outcome.textContent = `${cancellationText(receipt, label)} · Current readback unavailable.`;
+          } finally {
+            check.disabled = false;
+          }
+        });
+        row.append(outcome, check);
+      }
+      return row;
+    }));
+    list.hidden = !list.childElementCount;
+  }
 
   function settleStage(saved, execution, state) {
     const stage = saved.manualStart;
@@ -998,15 +1079,20 @@ if (element("walk-actions")) {
       : executions?.find(item => item.execution_id === owner && item.grant_owner === owner);
   };
 
-  const showMotionHandback = (task, refreshing = false) => {
+  const closedCancellation = (receipt) => ["confirmed", "unconfirmed"].includes(receipt?.state)
+    && decimalId(receipt.number) && receipt.number !== "0";
+
+  const showMotionHandback = (task, refreshing = false, fresh = false) => {
     if (!runEnded(task.state) || !linkedRun(task)) {
       handback.hidden = checkHandback.hidden = retryRelease.hidden = true;
       delete handback.dataset.state;
+      delete handback.dataset.returnedToStand;
       return;
     }
     const matches = (other) => other?.task_id === task.task_id && other.revision === task.revision && other.state === task.state;
     const saved = original;
-    if (matches(motionHandbackRequest?.task) && motionHandbackRequest.saved === saved) {
+    const failure = runtimeFailure;
+    if (!fresh && matches(motionHandbackRequest?.task) && motionHandbackRequest.saved === saved) {
       return motionHandbackRequest.request;
     }
     const stillCurrent = () => matches(walkTask) && linkedRun(walkTask)
@@ -1015,6 +1101,10 @@ if (element("walk-actions")) {
       && motionHandbackRequest?.request === request;
     const explicitCancel = saved?.manual && saved.action === "cancel";
     const cancellationPending = explicitCancel && saved.pending;
+    if (previousWorldRun()) {
+      previousWorld.canStart = false;
+      updateWalkActions();
+    }
     handback.hidden = checkHandback.hidden = false;
     retryRelease.hidden = true;
     if (!refreshing && !handback.dataset.state) {
@@ -1023,7 +1113,7 @@ if (element("walk-actions")) {
     const request = (async () => {
       let readFailure;
       try {
-        const result = await readHandback(task.task_id);
+        const result = await readHandback(task.task_id, fresh);
         if (!stillCurrent()) return;
         if (result.status !== 200) readFailure = result.value?.detail;
         if (result.status !== 200 || result.value?.task_id !== task.task_id) throw Error();
@@ -1036,6 +1126,19 @@ if (element("walk-actions")) {
         const cancellation = wrongNumber ? undefined : observedCancel;
         const cancelRetry = wrongNumber ? undefined : originalExecution?.cancel_retry;
         const displayedCancellation = cancellation ?? knownCancel;
+        if (original === saved && explicitCancel) {
+          if (result.value.revision === task.revision && typeof result.value.previous_world?.can_start === "boolean"
+              && closedCancellation(cancellation)
+              && (!cancelRetry || (closedCancellation(cancelRetry) && BigInt(cancelRetry.number) > BigInt(cancellation.number)))) {
+            previousWorld = {
+              original: saved.original, taskId: task.task_id, revision: task.revision, execution: originalExecution.execution_id,
+              cancel: cancellation, cancelRetry, canStart: result.value.previous_world.can_start, runtimeFailure: failure,
+            };
+          } else if (previousWorldRun()) {
+            previousWorld.canStart = false;
+          }
+        }
+        const historical = previousWorldRun();
         if (explicitCancel && displayedCancellation?.number) {
           walkTask.cancel = displayedCancellation;
           if (isAcceptedCancellation(displayedCancellation)) retry.hidden = true;
@@ -1046,7 +1149,7 @@ if (element("walk-actions")) {
         const latestCancellation = cancelRetry ?? displayedCancellation;
         const awaitingRegistration = !cancelRetry && cancellation?.state === "unconfirmed"
           && originalExecution?.handback_recovery_status === "ready";
-        if (cancellationPending && original === saved && latestCancellation?.number
+        if (cancellationPending && !historical && original === saved && latestCancellation?.number
             && (latestCancellation.state === "pending" || awaitingRegistration)) {
           if (pendingCancelRefresh?.saved !== saved || !matches(pendingCancelRefresh.task)
               || pendingCancelRefresh.number !== latestCancellation.number
@@ -1062,11 +1165,14 @@ if (element("walk-actions")) {
           item.status === "Handback confirmed" || item.acquisition?.handed_back || item.recovery?.handed_back));
         const denied = executions.find(item => item.status === "Acquisition denied");
         if (settled && confirmed) {
-          handback.textContent = explicitCancel ? "Cancellation confirmed." : "Device release confirmed.";
+          handback.textContent = explicitCancel ? "Cancellation confirmed. Device release confirmed." : "Device release confirmed.";
         } else if (cancellationPending) {
           handback.textContent = acceptedCancellationPending() ? "Cancellation in progress." : "Cancellation is unconfirmed.";
         } else {
-          handback.textContent = settled ? denied?.evidence || "No device operation recorded." : "Device release is unconfirmed.";
+          handback.textContent = settled
+            ? denied ? "The device denied the skill’s start." : "No device operation recorded."
+            : "Device release is unconfirmed.";
+          if (denied?.evidence) handback.append(document.createElement("br"), denied.evidence);
         }
         const followup = executions.find(item => item.recovery);
         if (followup) handback.append(document.createElement("br"), recoveryText(followup.recovery));
@@ -1092,7 +1198,7 @@ if (element("walk-actions")) {
           const readiness = recoveryExecutions.map(recoveryStatusText).find(Boolean);
           if (readiness) handback.append(document.createElement("br"), readiness);
         }
-        retryRelease.hidden = !needsRecovery || !eligible || !saved?.original;
+        retryRelease.hidden = Boolean(historical) || !needsRecovery || !eligible || !saved?.original;
         retryRelease.onclick = retryRelease.hidden ? null : () => {
           if (!busy && !withdrawing && !consoleChanged && original === saved && matches(walkTask)) {
             void run(() => recoverRelease(task, saved, eligible));
@@ -1103,6 +1209,11 @@ if (element("walk-actions")) {
           if (message === handbackRequired) message = "";
         } else {
           delete handback.dataset.state;
+        }
+        if (settled && explicitCancel && [cancellation, cancelRetry].some(returnedToStand)) {
+          handback.dataset.returnedToStand = "true";
+        } else {
+          delete handback.dataset.returnedToStand;
         }
         checkHandback.hidden = !needsRecovery;
         updateWalkActions();
@@ -1120,7 +1231,9 @@ if (element("walk-actions")) {
         return result;
       } catch {
         if (stillCurrent()) {
+          if (previousWorldRun()) previousWorld.canStart = false;
           delete handback.dataset.state;
+          delete handback.dataset.returnedToStand;
           handback.textContent = "Device release could not be checked.";
           if (typeof readFailure === "string" && readFailure) handback.append(document.createElement("br"), readFailure);
           if (walkTask.cancel?.number) {
@@ -1162,11 +1275,17 @@ if (element("walk-actions")) {
     if (walkTask) void showMotionHandback(walkTask);
   });
 
-  const requireTaskHandback = async () => {
+  const requireTaskHandback = async (starting = false) => {
     const task = walkTask;
     if (!task) return;
     if (!linkedRun(task)) throw Error("Check the original request on this target before continuing.");
-    const result = await (runEnded(task.state) ? showMotionHandback(task) : readHandback(task.task_id));
+    const result = await (runEnded(task.state) ? showMotionHandback(task, false, starting) : readHandback(task.task_id, starting));
+    if (previousWorldRun()) {
+      if (!linkedRun(task) || result?.value?.previous_world?.can_start !== true || !canStartAfterCancellation()) {
+        throw Error("The new simulation cannot start a skill yet.");
+      }
+      return;
+    }
     if (!linkedRun(task) || result?.status !== 200 || result.value.task_id !== task.task_id || !result.value.settled) {
       throw Error(handbackRequired);
     }
@@ -1191,30 +1310,37 @@ if (element("walk-actions")) {
       && pendingCancelRefresh.task.executions[0] === selected.executions?.[0]
       && (pendingCancelRefresh.registrationUntil === undefined
         || performance.now() < pendingCancelRefresh.registrationUntil);
-    if (selected?.state !== "Active" && !readPendingCancel()) return;
+    const waitingForNewWorld = () => !document.hidden && linkedRun(selected)
+      && runEnded(selected.state) && previousWorldRun() && !canStartAfterCancellation();
+    if (selected?.state !== "Active" && !readPendingCancel() && !waitingForNewWorld()) return;
     refresh = setTimeout(async () => {
       if (walkTask !== selected) return;
       if (selected.state !== "Active") {
-        if (!readPendingCancel()) return;
+        if (!readPendingCancel() && !waitingForNewWorld()) return;
         if (!busy && !withdrawing && checked) await showMotionHandback(selected, true);
         else scheduleRefresh();
         return;
       }
-      if (!busy && !sendingSpeed && !withdrawing && checked && linkedRun(selected) && !taskRefreshRequest) {
+      const taskIsCurrent = () => !document.hidden && walkTask === selected && linkedRun(selected);
+      const canReadTask = () => taskIsCurrent() && checked && !busy && !sendingSpeed && !withdrawing;
+      if (canReadTask() && skillServiceAvailable() && !taskRefreshRequest) {
+        const failure = runtimeFailure;
+        const identity = runtimeIdentity;
         taskRefreshRequest = call(`/api/tasks/${encodeURIComponent(selected.task_id)}`, {
           signal: AbortSignal.timeout(BROWSER_READ_TIMEOUT_MS),
         });
-        try {
-          const { status, value } = await taskRefreshRequest;
-          if (status === 200 && value.task_id === selected.task_id
-              && !busy && !withdrawing && checked && walkTask === selected && linkedRun(selected)) {
-            setWalkTask(value, "task");
-            return;
+        const result = await taskRefreshRequest.catch(() => undefined);
+        taskRefreshRequest = undefined;
+        if (taskIsCurrent() && failure === runtimeFailure && identity === runtimeIdentity) {
+          if (result?.status === 200 && result.value.task_id === selected.task_id) {
+            if (canReadTask()) {
+              setWalkTask(result.value, "task");
+              return;
+            }
+          } else {
+            taskReadEpoch = undefined;
+            if (!result || result.status === 503) reportRuntimeUnavailable();
           }
-        } catch {
-          // The original request stays available for recovery.
-        } finally {
-          taskRefreshRequest = undefined;
         }
       }
       if (walkTask === selected) {
@@ -1222,8 +1348,8 @@ if (element("walk-actions")) {
           support = undefined;
           deviceFeedback = undefined;
           stageStatus.textContent = "Device support is unconfirmed.";
-          updateWalkActions();
         }
+        updateWalkActions();
         scheduleRefresh();
       }
     }, ACTIVE_TASK_REFRESH_MS);
@@ -1238,6 +1364,7 @@ if (element("walk-actions")) {
     }
     if (kind === "submission") submissionReceipt = { id: original.original, taskId: value.task_id };
     walkTask = value;
+    taskReadEpoch = runtimeFailure;
     if (previous?.task_id === value.task_id && previous.state === "Active" && runEnded(value.state) && !stopPending()) {
       message = "";
     }
@@ -1297,7 +1424,11 @@ if (element("walk-actions")) {
 
   const showUncertain = (saved, detail) => {
     if (original !== saved) return;
-    retry.hidden = acceptedCancellationPending();
+    retry.hidden = Boolean(previousWorldRun()) || acceptedCancellationPending();
+    if (previousWorldRun()) {
+      display("", detail);
+      return;
+    }
     if (retry.hidden) {
       display("Cancellation in progress.");
       return;
@@ -1343,14 +1474,16 @@ if (element("walk-actions")) {
       if (original !== saved) return;
       if (result.status === 200) {
         const withdrawal = saved.action === "cancel_prepare";
-        retain({ ...result.value, turn: saved.turn, action: withdrawal ? "withdraw" : "submit", pending: true });
+        retain({ ...result.value, turn: saved.turn, action: withdrawal ? "withdraw" : "submit", pending: true,
+          checkPreviousWorld: saved.checkPreviousWorld });
         if (!withdrawal && result.value.manual && result.value.session && !lease) startHeartbeats(result.value);
         if (withdrawal) await sendOriginal();
         else await findOriginal();
         return;
       }
       if (result.status === 404) {
-        settleNoTask("This voice request did not start a run.");
+        if (saved.checkPreviousWorld) await restorePreviousCancellation(saved);
+        else settleNoTask("This voice request did not start a run.");
       } else {
         display("The voice request is unconfirmed. Check the original request in Run details.", result.value.detail);
       }
@@ -1398,14 +1531,54 @@ if (element("walk-actions")) {
           retry.hidden = !lease;
         }
       }
+    } else if (saved.checkPreviousWorld && result.status === 422 && result.value.disposition === "NotAdmitted") {
+      await restorePreviousCancellation(saved);
     } else if (!settleClosedOriginal(result)) {
       showUncertain(saved);
     }
   };
 
-  const sendOriginal = async () => {
-    const saved = original;
+  async function restorePreviousCancellation(saved) {
+    const history = saved.previousCancellations ?? [];
+    const previous = history.at(-1);
+    if (!previous || original !== saved || consoleChanged) return;
+    if (lease) dropLease();
+    checked = false;
+    storeOriginal({ original: previous.original, action: "cancel", manual: true, pending: true,
+      previousCancellations: history.slice(0, -1) });
+    await findOriginal();
+  }
+
+  async function recheckPreviousWorld(saved) {
+    const previous = saved.previousCancellations?.at(-1);
+    if (!previous) return false;
+    const result = await readHandback(previous.taskId, true).catch(() => undefined);
+    if (original !== saved || consoleChanged) return false;
+    const value = result?.value;
+    const execution = value?.executions?.find(item => item.execution_id === previous.execution
+      && item.grant_owner === previous.execution);
+    return result?.status === 200 && value.task_id === previous.taskId && value.revision === previous.revision
+      && value.previous_world?.can_start === true && closedCancellation(execution?.cancel)
+      && execution.cancel.number === previous.cancel.number && execution.cancel_retry?.number === previous.cancelRetry?.number;
+  }
+
+  const sendOriginal = async (allowed = () => true) => {
+    let saved = original;
     const withdrawal = withdrawalRequested(saved);
+    const startingAfterCancellation = !withdrawal && saved.checkPreviousWorld;
+    if (startingAfterCancellation) {
+      const authorized = await recheckPreviousWorld(saved);
+      if (original !== saved || consoleChanged) return;
+      if (!authorized || document.hidden || !allowed()) {
+        await restorePreviousCancellation(saved);
+        display("The new simulation cannot start a skill yet.");
+        return;
+      }
+      // After sending, recovery must follow the original request even if the
+      // adopted skill has already taken Control out of Standby.
+      retain({ ...saved, checkPreviousWorld: false });
+      saved = original;
+    }
     const body = withdrawal ? saved.original : saved.request;
     const manualCancel = saved.action === "cancel" && saved.manual;
     const until = performance.now() + BROWSER_READ_TIMEOUT_MS;
@@ -1426,6 +1599,15 @@ if (element("walk-actions")) {
       return;
     }
     if (original !== saved || consoleChanged) return;
+    if (!withdrawal && result.status === 409 && result.value.disposition === "NotDispatched") {
+      if (startingAfterCancellation) {
+        await restorePreviousCancellation(saved);
+        display(result.value.detail);
+      } else {
+        settleNoTask(result.value.detail, undefined, true);
+      }
+      return;
+    }
     if (result.status === 200) {
       if (!withdrawal) {
         await findOriginal();
@@ -1462,6 +1644,11 @@ if (element("walk-actions")) {
       return;
     }
     if (original !== saved) return;
+    if (!stage.velocity && result.status === 409 && result.value.disposition === "NotDispatched") {
+      retry.hidden = !lease;
+      display(result.value.detail);
+      return;
+    }
     if (initialSpeedAttempt && stage.velocity && !stage.zero && result.status === 429
         && result.value?.disposition === "NotDispatched") {
       retain({ ...saved, manualStart: { ...stage, pending: false, disposition: "NotDispatched" } });
@@ -1518,7 +1705,8 @@ if (element("walk-actions")) {
       return;
     }
     const { original: id, request, manual: owned } = result.value;
-    retain({ original:id, request, action:"submit", pending:true, ...(owned ? { manual: true, skill } : {}) });
+    retain({ original:id, request, action:"submit", pending:true,
+      ...(previousWorldRun() ? { checkPreviousWorld: true } : {}), ...(owned ? { manual: true, skill } : {}) });
     if (owned) startHeartbeats(result.value);
     walkTask = undefined;
     updateWalkActions();
@@ -1548,7 +1736,7 @@ if (element("walk-actions")) {
       }
       return;
     }
-    if (!original || withdrawing) return;
+    if (!original || withdrawing || previousWorldRun()) return;
     withdrawing = true;
     if (lease) dropLease();
     retry.hidden = true;
@@ -1587,7 +1775,7 @@ if (element("walk-actions")) {
       preparing = { cancelled: false };
       updateWalkActions();
       try {
-        await requireTaskHandback();
+        await requireTaskHandback(true);
       } catch (error) {
         if (!preparing.cancelled) display(error.message);
         return;
@@ -1604,7 +1792,7 @@ if (element("walk-actions")) {
     return startMotion(async () => {
       if (!available()) return;
       cancelVoiceRelay = cancel;
-      retain({ turn, action: "prepare", pending: true });
+      retain({ turn, action: "prepare", pending: true, ...(previousWorldRun() ? { checkPreviousWorld: true } : {}) });
       walkTask = undefined;
       updateWalkActions();
       const intended = original;
@@ -1625,9 +1813,9 @@ if (element("walk-actions")) {
         display("The voice request is unconfirmed. Check the original request in Run details.", result?.value.detail);
         return;
       }
-      retain({ ...result.value, turn, action: "submit", pending: true });
+      retain({ ...result.value, turn, action: "submit", pending: true, checkPreviousWorld: intended.checkPreviousWorld });
       if (result.value.manual) startHeartbeats(result.value);
-      await sendOriginal();
+      await sendOriginal(available);
       if (result.value.manual && original?.turn === turn && original.action === "submit") {
         if (available()) await prepareStage(result.value.skill, available);
         else await withdraw("withdraw");
@@ -1716,6 +1904,7 @@ if (element("walk-actions")) {
     }
   })));
   if (original?.pending || pendingStart(original)) display("Check the original request in Run details.");
+  showPreviousCancellations();
   updateWalkActions();
   const unavailableSkills = "Skills are unavailable. Check the connection.";
   const loadActions = async () => {
@@ -1747,7 +1936,7 @@ if (element("walk-actions")) {
   walkReady = (async () => {
     await loadActions();
     if (restoreReleasedRun(original) || manualCancellationPending()
-        || (original && !settledOriginal(original) && (!original.pending || original.turn))) {
+        || (original && !settledOriginal(original) && (!original.pending || original.turn || original.checkPreviousWorld))) {
       await run(findOriginal);
     }
   })();
@@ -2700,23 +2889,30 @@ function showGimbalPose(binding, frame, expires) {
   showGimbalMeasurements(binding, !body && frame?.body_joints ? { ...frame, body_joints: undefined } : frame, expires);
 }
 
-function showObservations(value, requestedAt) {
-  if (element("robot-canvas")?.dataset.pose !== "world") {
-    const valid = value.connected && (value.feedback_fresh ?? value.feedback_recently_received);
-    showMotorMeasurements(valid ? value.started?.binding : undefined,
-      (joint) => value.feedback?.samples?.find(([, name]) => name === joint)?.[2]?.Measured?.position_rad,
-      value.feedback_fresh !== true);
+let bodyFeedbackExpiry;
+function showBodyFeedback(connected, binding, sample, expires) {
+  clearTimeout(bodyFeedbackExpiry);
+  const remaining = expires - performance.now();
+  const current = remaining > 0 ? sample : undefined;
+  if (current) {
+    bodyFeedbackExpiry = setTimeout(() => showBodyFeedback(connected, binding, current, expires),
+      Math.min(Math.ceil(remaining), 2 ** 31 - 1));
   }
-  if (element("robot-canvas")) window.dispatchEvent(new CustomEvent("onboard-observations", { detail: value }));
-  const inertialSource = element("body-inertial-source");
-  if (inertialSource) {
-    const sample = value.body_feedback;
-    const vector = (values) => values?.map(part => formatMeasurement(part)).join(", ") ?? "—";
-    element("body-motion-angular-velocity").textContent = vector(sample?.angular_velocity_rad_per_s);
-    element("body-motion-gravity").textContent = vector(sample?.projected_gravity);
-    inertialSource.textContent = sample
-      ? `Robot Control · ${value.started.binding} · sample ${sample.last_observed_at.ns} source ns`
-      : `Robot Control · ${value.connected ? "No current body feedback" : "Disconnected"}`;
+  const vector = (values) => values?.map(part => formatMeasurement(part)).join(", ") ?? "—";
+  element("body-motion-angular-velocity").textContent = vector(current?.angular_velocity_rad_per_s);
+  element("body-motion-gravity").textContent = vector(current?.projected_gravity);
+  element("body-inertial-source").textContent = current
+    ? `Robot Control · ${binding} · sample ${current.last_observed_at.ns} source ns`
+    : `Robot Control · ${connected ? "No current body feedback" : "Disconnected"}`;
+}
+
+function showObservations(value, requestedAt) {
+  const standbyExpires = requestedAt + value.standby_feedback_valid_for_ms;
+  showJointObservations(value, standbyExpires);
+  if (element("body-inertial-source")) {
+    // Anchor the server's remaining time to the request, so a delayed reply cannot renew a sample.
+    const expires = requestedAt + (value.body_feedback_valid_for_ms ?? 0);
+    showBodyFeedback(value.connected, value.started?.binding, value.body_feedback, expires);
   }
   const gimbalPanel = element("observation-gimbal");
   const dedicated = gimbalPanel.dataset.configured === "true";
@@ -2738,16 +2934,38 @@ function showObservations(value, requestedAt) {
   element("observation-gimbal-source").textContent = gimbal
     ? `${gimbalSource.started.binding} · Frame ${gimbal.device_frame_sequence} · ${gimbal.observed_at.boot} · ${gimbal.observed_at.ns} source ns`
     : "";
+  const receipt = value.connected ? value.receipt : undefined;
+  element("observation-receipt-field").hidden = !receipt;
+  element("observation-receipt").textContent = receipt ? JSON.stringify(receipt, null, 2) : "";
+}
+
+let standbyFeedbackExpiry;
+function showJointObservations(value, expires) {
+  clearTimeout(standbyFeedbackExpiry);
+  const remaining = expires - performance.now();
+  if (value.standby_feedback_valid_for_ms != null) {
+    if (remaining > 0) {
+      standbyFeedbackExpiry = setTimeout(() => showJointObservations(value, expires),
+        Math.min(Math.ceil(remaining), 2 ** 31 - 1));
+    } else {
+      value = { ...value, feedback: null, feedback_fresh: null, feedback_recently_received: false };
+    }
+  }
+  if (element("robot-canvas")?.dataset.pose !== "world") {
+    const valid = value.connected && (value.feedback_fresh ?? value.feedback_recently_received);
+    showMotorMeasurements(valid ? value.started?.binding : undefined,
+      (joint) => value.feedback?.samples?.find(([, name]) => name === joint)?.[2]?.Measured?.position_rad,
+      value.feedback_fresh !== true);
+  }
+  if (element("robot-canvas")) window.dispatchEvent(new CustomEvent("onboard-observations", { detail: value }));
   if (!value.connected) {
     observationStatus("stale", "Disconnected · coverage unknown");
     element("observation-count").textContent = "";
     element("observation-details").hidden = true;
     element("observation-joints").replaceChildren();
-    element("observation-receipt-field").hidden = true;
-    element("observation-receipt").textContent = "";
     return;
   }
-  const { started, feedback, receipt, last_gap } = value;
+  const { started, feedback, last_gap } = value;
   if (value.feedback_fresh === true) observationStatus("available", "Live");
   else if (value.feedback_fresh === false) observationStatus("stale", "Stale · previous sample");
   else if (feedback && !value.feedback_recently_received) observationStatus("stale", "Previous sample · source age unavailable");
@@ -2780,8 +2998,6 @@ function showObservations(value, requestedAt) {
     return row;
   });
   element("observation-joints").replaceChildren(...joints);
-  element("observation-receipt-field").hidden = !receipt;
-  element("observation-receipt").textContent = receipt ? JSON.stringify(receipt, null, 2) : "";
 }
 
 async function checkObservations() {
@@ -2944,8 +3160,12 @@ if (localCamera) {
       else stopMainCamera();
       return;
     }
+    if (!window.isSecureContext) {
+      stopMainCamera("Open the Web Console on localhost or over HTTPS to use this computer’s camera.", "unavailable");
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
-      stopMainCamera("Camera access is unavailable in this browser.", "unavailable");
+      stopMainCamera("Camera access is unavailable in this browser. Try using another browser.", "unavailable");
       return;
     }
     const current = {};
@@ -2977,10 +3197,12 @@ if (localCamera) {
       if (preview !== current) return;
       clearTimeout(current.timer);
       localCamera.hidden = false;
-      showPreviewState(status, "Live", "available");
+      showPreviewState(status, "Preview on", "available");
     } catch (error) {
       if (preview !== current) return;
-      const text = error.name === "NotAllowedError" ? "Camera access was denied." : "This computer’s camera is unavailable.";
+      const text = error.name === "NotAllowedError"
+        ? "Camera access was denied. Allow camera access in your browser and select Camera again."
+        : "This computer’s camera is unavailable. Check the connection and select Camera again.";
       stopMainCamera(text, "unavailable");
     }
   });

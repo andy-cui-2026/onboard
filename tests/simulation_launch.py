@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import types
@@ -234,6 +235,88 @@ class SimulationStartupTests(unittest.TestCase):
             ):
                 launch.resolve_profile_paths({"skill": {key: True}}, Path("/tmp"))
 
+    def test_joint_only_projection_keeps_the_world_and_excludes_skill_authority(self):
+        head = "gimbal/head.json"
+        profile = {
+            "head_axes": f"payload/{head}",
+            "scene": "payload/scene/scene.json",
+            "initial_pose": "payload/pose.json",
+            "payload": {"sha256": {"scene/scene.json": "a", "pose.json": "b", head: "c"}},
+            "console": {"io_timeout_ms": 100},
+            "motion": {
+                "machine": "machine", "reference_frame": "world", "reference_point": "body",
+                "calibration_version": "1", "max_age_ms": 50,
+            },
+            "operator_joint": {
+                "mode": "single_joint", "source": {"identity": "console", "generation": 1},
+                "observation": {"capacity": 4, "check_period": {"secs": 0, "nanos": 20_000_000}},
+            },
+            "control": {
+                "hardware": {"scenario": {}, "joints": [{"id": 1, "name": "body_joint"}]},
+                "control": {
+                    "identity": "simulation",
+                    "device": {"policy_setup": {"runtime": "payload/ort.so"}},
+                    "modes": [
+                        {"name": "walk", "scope": "fleet", "tracking": {"policy": {}}},
+                        {"name": "single_joint", "scope": "joint"},
+                    ],
+                },
+            },
+        }
+        run = Path("/run/simulation")
+        control, skill, actions = launch.project(profile, run, run, 2001, enable_skill=False)
+        argv = launch.project_operator_joint(profile["operator_joint"], control, 2003, ("pitch", "yaw", "roll"))
+        binding = control["control"]
+        self.assertIsNone(skill)
+        self.assertEqual(actions, [])
+        self.assertEqual(binding["sources"], [
+            {"identity": "console", "generation": 1, "uid": 2003, "role": "independent",
+             "modes": ["single_joint"]},
+        ])
+        self.assertEqual(argv[-4:], ["--head-joints", "yaw", "pitch", "roll"])
+        self.assertEqual(binding["modes"], [{"name": "single_joint", "scope": "joint"}])
+        self.assertNotIn("policy_setup", binding["device"])
+        self.assertFalse(binding["device"]["locomotion_session"])
+        self.assertNotIn("motion", control["hardware"])
+        self.assertEqual(control["hardware"]["head_axes"]["sha256"], "c")
+        self.assertEqual(profile["control"]["control"]["modes"][0]["scope"], "fleet")
+
+        profile["motion_actions"] = [{"contract_id": "walk", "version": "1", "goal": "walk"}]
+        profile["control_source"] = {"identity": "skill", "generation": 1}
+        profile["skill"] = {
+            "library": {"entries": [{"id": "walk", "bindings": [{
+                "id": "walk", "evidence_source": "world", "object": "robot",
+            }]}]},
+            "limits": {"io_timeout_ms": 100},
+            "robot_control": {"readback": {}},
+            "task_methods": [{"contract_id": "walk", "version": "1", "steps": [{
+                "entry_id": "walk", "binding_id": "walk", "allowed_targets": [{
+                    "forward_mm_per_s": 0, "lateral_mm_per_s": 0, "yaw_mrad_per_s": 0,
+                }],
+            }]}],
+        }
+        with_operator, skill, _ = launch.project(profile, run, run, 2001)
+        profile.pop("operator_joint")
+        without_operator, skill_only, _ = launch.project(profile, run, run, 2001)
+        self.assertEqual(without_operator["control"]["modes"], with_operator["control"]["modes"])
+        self.assertEqual(without_operator["control"]["modes"][0]["scope"],
+                         {"joints": {"resources": ["body_joint"]}})
+        self.assertEqual(without_operator["hardware"]["head_axes"], with_operator["hardware"]["head_axes"])
+        self.assertEqual(skill_only["observation_sources"], skill["observation_sources"])
+
+    def test_running_skill_exit_leaves_the_shared_control_service_in_charge(self):
+        runtime = launch.Runtime(Path("/run/simulation"), Path("/state"), 1, 1,
+                                 independent_operator=True)
+        control = types.SimpleNamespace(poll=lambda: None)
+        runtime.services = [("control", control, 1), ("skill", types.SimpleNamespace(poll=lambda: -9), 1)]
+        with patch.object(runtime, "report_optional_exit") as report:
+            runtime.check()
+            report.assert_called_once_with("skill", -9)
+        self.assertFalse(runtime.stopping)
+        control.poll = lambda: 1
+        with self.assertRaisesRegex(RuntimeError, "control exited with status 1"):
+            runtime.check()
+
     def test_desktop_browser_receives_the_loopback_origin(self):
         self.check_console_startup(desktop=True)
 
@@ -248,7 +331,10 @@ class SimulationStartupTests(unittest.TestCase):
             with self.subTest(report=report):
                 self.check_console_startup(desktop=True, report=report)
 
-    def check_console_startup(self, *, desktop, bounded_motion=True, report=None):
+    def test_manual_walk_uses_task_control_without_a_joint_scope(self):
+        self.check_console_startup(desktop=False, manual_walk=True)
+
+    def check_console_startup(self, *, desktop, bounded_motion=True, report=None, manual_walk=False):
         origin = "http://127.0.0.1:17856/"
         ready = (origin + "\n").encode()
         console_report = ready if report is None else report
@@ -273,18 +359,29 @@ class SimulationStartupTests(unittest.TestCase):
                 "startup_timeout_ms": 100, "shutdown_timeout_ms": 100,
                 "state_directory": str(root / "state"), "runtime_directory": str(root),
             }
+            if manual_walk:
+                profile["console"]["control_idle_ms"] = 1_000
             if desktop:
                 profile["browser"] = ["/bin/true"]
             control = {
                 "sockets": {"skill": "/tmp/control.sock"},
                 "control": {"modes": []},
+                "hardware": {},
             }
-            actions = [{"contract_id": "walk", "object": "robot", "command": {"kind": "walk"}}]
+            actions = [{"contract_id": "walk", "method_version": "1", "object": "robot",
+                        "command": {"kind": "manual_walk" if manual_walk else "walk"}}]
             names = []
+            skill_notify = None
+
+            def send_stopping():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+                    channel.sendto(b"STOPPING=1", skill_notify)
 
             def start(runtime, name, argv, **options):
+                nonlocal skill_notify
                 names.append(name)
                 if name == "skill":
+                    skill_notify = options["env"]["NOTIFY_SOCKET"]
                     installed = json.loads(Path(argv[-1]).read_bytes())
                     self.assertEqual(installed["limits"]["task_window_ms"], 120_000)
                     self.assertNotIn("bounded_motion_window", installed)
@@ -294,6 +391,11 @@ class SimulationStartupTests(unittest.TestCase):
                         self.assertNotIn("bounded_simulation", installed)
                 if name == "console":
                     self.assertTrue(options["pipe"])
+                    self.assertEqual(argv[2], skill["socket_path"])
+                    self.assertEqual("--control-idle-ms" in argv, manual_walk)
+                    self.assertNotIn("--control-scope", argv)
+                    if manual_walk:
+                        self.assertEqual(argv[argv.index("--control-idle-ms") + 1], "1000")
                     self.assertEqual((runtime.run / "browser").exists(), desktop)
                     motion_path = Path(argv[argv.index("--motion-actions") + 1])
                     self.assertEqual(json.loads(motion_path.read_bytes()), actions)
@@ -310,6 +412,9 @@ class SimulationStartupTests(unittest.TestCase):
                 configured = json.loads(path.read_bytes())
                 self.assertIs(configured["bounded_simulation"], True)
                 self.assertEqual(configured["limits"]["task_window_ms"], 120_000)
+                return {"motion_qualification": {"task_methods": [
+                    {"contract_id": "walk", "version": "1", "manual_authorization_ms": 2_200},
+                ]}}
 
             if not launches:
                 result = self.assertRaisesRegex(RuntimeError, "configured loopback origin")
@@ -323,21 +428,23 @@ class SimulationStartupTests(unittest.TestCase):
                 patch.object(launch, "qualify_motion_evidence", side_effect=qualify),
                 patch.object(launch, "qualify_managed_configuration", side_effect=cold_check) as check_skill,
                 patch.object(launch, "snapshot_environment", return_value={}),
+                patch.object(launch, "check_configuration", return_value=b"{}") as check_console,
                 patch.object(launch, "service_ready"),
                 patch.object(launch.signal, "signal"),
                 patch.object(launch.Runtime, "start", start),
                 patch.object(launch.Runtime, "wait"),
-                patch.object(launch.Runtime, "stop") as stop,
+                patch.object(launch.Runtime, "stop", side_effect=send_stopping) as stop,
                 patch.object(launch.Runtime, "check", launch.Runtime.signal_stop),
                 result,
             ):
                 launch.launch(profile)
             stop.assert_called_once()
             self.assertEqual(check_skill.call_count, int(bounded_motion))
+            self.assertEqual(check_console.call_count, int(manual_walk))
             self.assertEqual(names.count("browser"), int(desktop and launches))
             lines = output.getvalue().splitlines()
             self.assertEqual("Onboard simulation ready" in lines, launches)
-            self.assertEqual(f"Console origin: {origin}" in lines, launches)
+            self.assertEqual(f"Open Web Console at {origin}" in lines, launches)
             self.assertFalse(list(root.glob("ob-*")))
 
 

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use anyhow::{Context, Result, bail, ensure};
-use onboard_operator_client::{body_feedback_stamp, observation_gap};
-use onboard_robot_control_sdk::BodyFeedbackSample;
+use onboard_operator_client::{body_feedback_stamp, observation_gap, standby_feedback_stamp};
+use onboard_robot_control_sdk::{BodyFeedbackSample, StandbyFeedbackSample};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -17,6 +17,7 @@ pub(crate) enum EventKind {
     Feedback,
     GimbalFeedback,
     BodyFeedback,
+    StandbyFeedback,
     TeachingFeedback { grant: u64, sample_index: u64 },
     TeachingEnded { grant: u64, required_samples: u64 },
     Receipt,
@@ -120,6 +121,14 @@ impl Event {
                 "Body feedback does not match the observation source"
             );
             (EventKind::BodyFeedback, feedback, None)
+        } else if let Some(feedback) = frame.get_mut("StandbyFeedback") {
+            ensure!(
+                feedback["binding"].as_str() == Some(binding)
+                    && feedback.get("grant").is_none()
+                    && feedback.get("transaction").is_none(),
+                "Standby feedback does not match the observation source"
+            );
+            (EventKind::StandbyFeedback, feedback, None)
         } else if let Some(feedback) = frame.get_mut("TeachingFeedback") {
             let start = &feedback["started_at"];
             let start_time = start["ns"]
@@ -181,10 +190,20 @@ impl Event {
         } else {
             let sample = payload
                 .get("sample")
-                .context("Missing body feedback sample")?;
-            let sample = Option::<BodyFeedbackSample>::deserialize(sample)
-                .context("Invalid body feedback sample")?;
-            let time_ns = body_feedback_stamp(boot_id, sample.as_ref())?.map(|stamp| stamp.ns);
+                .context("Missing observation sample")?;
+            let time_ns = match kind {
+                EventKind::BodyFeedback => {
+                    let sample = Option::<BodyFeedbackSample>::deserialize(sample)
+                        .context("Invalid body feedback sample")?;
+                    body_feedback_stamp(boot_id, sample.as_ref())?.map(|stamp| stamp.ns)
+                }
+                EventKind::StandbyFeedback => {
+                    let sample = Option::<StandbyFeedbackSample>::deserialize(sample)
+                        .context("Invalid standby feedback sample")?;
+                    standby_feedback_stamp(boot_id, sample.as_ref())?.map(|stamp| stamp.ns)
+                }
+                _ => unreachable!("This observation has a direct timestamp"),
+            };
             (time_ns, Some(boot_id))
         };
         let sequence = payload["sequence"]

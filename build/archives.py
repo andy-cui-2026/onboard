@@ -14,7 +14,7 @@ import tomllib
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build.board_artifacts import extract_crate, sha256_file
+from build.board_artifacts import extract_crate, release_sdk_dir, sha256_file
 from build.cargo_manifest import REGISTRY
 
 INPUTS = Path(__file__).resolve().with_name("inputs")
@@ -57,9 +57,9 @@ def prepare(lock, destination, supplied):
         file = package + ".crate"
         provider = PROVIDERS.get(name)
         if provider:
-            if provider not in origins:
+            if provider != "hardware-interface" and provider not in origins:
                 origins[provider] = tomllib.loads((INPUTS / f"{provider}.toml").read_text())["source_commit"]
-            archive = supplied.with_name(file) if supplied and provider == "skill-execution" else INPUTS / file
+            archive = supplied.with_name(file) if supplied and provider == "skill-execution" else release_sdk_dir() / file
         else:
             if name.startswith("onboard-"):
                 raise SystemExit(f"Unexpected Onboard archive {name}")
@@ -69,8 +69,8 @@ def prepare(lock, destination, supplied):
         files = {str(path.relative_to(directory)): sha256_file(path)
                  for path in sorted(directory.rglob("*")) if path.is_file()}
         (directory / ".cargo-checksum.json").write_text(json.dumps({"files": files, "package": checksum}))
-        if commit:
-            print(f"Verified {name} {commit} sha256={checksum}", flush=True)
+        if provider:
+            print(f"Verified {name} {version} sha256={checksum}", flush=True)
             pins.append(f"{checksum}  {archive.resolve()}\n")
     (destination / "provider.sha256").write_text("".join(pins))
     (destination / "cargo.toml").write_text(
